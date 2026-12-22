@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -5,22 +6,24 @@ import polars as pl
 import pytest
 from synth import TICK, random_stream
 
-from counterflow.book import book_at, replay
+from counterflow.book import ASK, BID, book_at, replay
 from counterflow.tokenizer import (
     EXACT_MAX,
-    FAR_EDGES,
+    LAYOUTS,
     N_DT_BINS,
     N_SIZE_BINS,
-    TOKENS_PER_EVENT,
-    VOCAB,
+    MidBlock,
     Simulator,
     Tokenizer,
+    Touch,
     _quantile_edges,
-    far_bin_of,
-    level_tokens,
     price_from_tick_offset,
+    price_from_touch_offset,
     tick_offset,
+    touch_offset,
 )
+
+ALL = sorted(LAYOUTS)
 
 
 @pytest.mark.parametrize("seed", range(5))
@@ -35,26 +38,75 @@ def test_tick_offset_roundtrip(seed: int) -> None:
     assert back == price.tolist()
 
 
-def test_touch_offsets() -> None:
-    # 1-tick spread: best bid is -1, best ask is +1
-    bb, ba = 100 * TICK, 101 * TICK
-    m = tick_offset(np.array([bb, ba, ba + 2 * TICK]), np.array([bb + ba] * 3), TICK)
-    assert m.tolist() == [-1, 1, 3]
-    # 2-tick spread: the mid is on the grid and gets offset 0
-    m = tick_offset(np.array([101 * TICK]), np.array([202 * TICK]), TICK)
-    assert m.tolist() == [0]
+def test_touch_offset_roundtrip_and_sign() -> None:
+    rng = np.random.default_rng(0)
+    bb = rng.integers(10_000, 10_000_000, 2000) * TICK
+    ba = bb + rng.integers(1, 50, 2000) * TICK
+    side = rng.integers(0, 2, 2000)
+    price = np.where(side == BID, bb, ba) + rng.integers(-3000, 3000, 2000) * TICK
+    d = touch_offset(price, side, bb, ba, TICK)
+    back = [price_from_touch_offset(int(x), int(s), int(b), int(a), TICK)
+            for x, s, b, a in zip(d, side, bb, ba, strict=True)]
+    assert back == price.tolist()
+    # at the touch = 0; deeper = positive; inside the spread = negative, for both sides
+    one = np.array([1])
+    bb1, ba1 = 100 * TICK, 103 * TICK
+    assert touch_offset(100 * TICK * one, BID * one, bb1, ba1, TICK) == 0
+    assert touch_offset(98 * TICK * one, BID * one, bb1, ba1, TICK) == 2
+    assert touch_offset(101 * TICK * one, BID * one, bb1, ba1, TICK) == -1
+    assert touch_offset(105 * TICK * one, ASK * one, bb1, ba1, TICK) == 2
+    assert touch_offset(102 * TICK * one, ASK * one, bb1, ba1, TICK) == -1
 
 
-def test_level_tokens_exact_and_far() -> None:
-    m = np.array([0, 1, -1, 255, 256, -65535, 65536, -10**7])
-    hi, lo = level_tokens(m)
-    assert np.all((hi >= VOCAB.hi0) & (hi < VOCAB.lo0))
-    assert np.all((lo >= VOCAB.lo0) & (lo < VOCAB.size0))
-    for k in range(6):  # exact: hi/lo determine m
-        assert far_bin_of(int(hi[k])) is None
-    assert far_bin_of(int(hi[6])) == 0
-    assert far_bin_of(int(hi[7])) == len(FAR_EDGES) - 1
-    assert len(set(zip(hi[:6].tolist(), lo[:6].tolist(), strict=True))) == 6
+def _frame(price: list[int], side: list[int], bb: int, ba: int) -> pl.DataFrame:
+    n = len(price)
+    return pl.DataFrame({"price": price, "side": side, "type": [0] * n,
+                         "mid2": [bb + ba] * n, "spread": [ba - bb] * n})
+
+
+def test_touch_level_tokens() -> None:
+    lay = Touch()
+    bb, ba = 100_000 * TICK, 100_001 * TICK
+    d = [0, -64, 447, 448, -65, 65535, -65535, 65536, -10**7]
+    price = [bb - x * TICK for x in d]
+    head = lay.encode_head(_frame(price, [BID] * len(d), bb, ba), TICK)
+    level, fine = head[:, 1], head[:, 2]
+    assert (fine[:3] == lay.null_fine).all() and (level[:3] < lay.coarse0).all()  # one token
+    assert ((level[3:7] >= lay.coarse0) & (level[3:7] < lay.far0)).all()  # coarse + fine
+    assert ((fine[3:7] >= lay.fine0) & (fine[3:7] < lay.null_fine)).all()
+    assert (level[7:] >= lay.far0).all() and (fine[7:] == lay.null_fine).all()  # far bins
+    for i in range(7):  # every non-far offset decodes exactly
+        _, side, p = lay.decode_head(tuple(int(x) for x in head[i]), bb, ba, TICK,
+                                     lambda b: 0)
+        assert side == BID and p == price[i]
+
+
+def test_kind_token_merges_type_and_side() -> None:
+    lay = Touch()
+    f = pl.DataFrame({"price": [5 * TICK] * 8, "side": [0, 1] * 4,
+                      "type": [0, 0, 1, 1, 2, 2, 3, 3], "mid2": [11 * TICK] * 8,
+                      "spread": [TICK] * 8})
+    head = lay.encode_head(f, TICK)
+    assert sorted(set(head[:, 0].tolist())) == list(range(lay.kind0, lay.kind0 + 8))
+    for row, t, s in zip(head, f["type"], f["side"], strict=True):
+        et, sd, _ = lay.decode_head(tuple(int(x) for x in row), 5 * TICK, 6 * TICK, TICK,
+                                    lambda b: 0)
+        assert (et, sd) == (t, s)
+
+
+def test_layout_ids_are_disjoint_and_cover_vocab() -> None:
+    for lay in LAYOUTS.values():
+        ranges = lay.ranges()
+        assert len(ranges) == lay.tokens_per_event
+        ids = np.concatenate([np.arange(lo, hi) for lo, hi in ranges])
+        assert len(ids) == len(set(ids.tolist())) == lay.vocab_size - 2
+        assert ranges[-2] == (lay.size0, lay.dt0) and ranges[-1][0] == lay.dt0
+
+
+def test_phase1_ids_unchanged() -> None:
+    lay = MidBlock()  # the Phase 1 checkpoint depends on these ids
+    assert (lay.type0, lay.side0, lay.hi0, lay.lo0, lay.size0, lay.dt0, lay.vocab_size) == (
+        2, 6, 8, 544, 800, 832, 864)
     assert EXACT_MAX == 65536
 
 
@@ -64,42 +116,59 @@ def test_quantile_edges_fixed_count() -> None:
     assert len(_quantile_edges(np.array([5] * 100 + [7] * 3), 32)) == 31  # discrete data
 
 
-def test_encode_ranges_and_grammar() -> None:
+@pytest.mark.parametrize("layout", ALL)
+def test_encode_ranges_and_grammar(layout: str) -> None:
     f = replay(random_stream(seed=1)).frame
-    tok = Tokenizer.fit(f)
-    x = tok.encode(f).reshape(-1, TOKENS_PER_EVENT)
-    for pos, (lo, hi) in enumerate(VOCAB.ranges()):
+    tok = Tokenizer.fit(f, layout)
+    lay = tok.layout
+    x = tok.encode(f).reshape(-1, lay.tokens_per_event)
+    for pos, (lo, hi) in enumerate(lay.ranges()):
         assert np.all((x[:, pos] >= lo) & (x[:, pos] < hi)), pos
-    assert x[:, 4].max() - VOCAB.size0 < N_SIZE_BINS
-    assert x[:, 5].max() - VOCAB.dt0 < N_DT_BINS
-    # dt == 0 token exactly for events sharing the previous event's timestamp
+    for pos, (classify, ranges) in lay.conditional().items():  # conditional grammar holds
+        for prev, tokv in zip(x[:, pos - 1], x[:, pos], strict=True):
+            lo, hi = ranges[classify(int(prev))]
+            assert lo <= tokv < hi
+    assert x[:, -2].max() - lay.size0 < N_SIZE_BINS
+    assert x[:, -1].max() - lay.dt0 < N_DT_BINS
     same = np.diff(f["ts_ns"].to_numpy(), prepend=f["ts_ns"][0]) == 0
-    assert np.array_equal(x[:, 5] == VOCAB.dt0, same)
+    assert np.array_equal(x[:, -1] == lay.dt0, same)
 
 
-def test_save_load(tmp_path: Path) -> None:
+@pytest.mark.parametrize("layout", ALL)
+def test_save_load(tmp_path: Path, layout: str) -> None:
     f = replay(random_stream(seed=2)).frame
-    tok = Tokenizer.fit(f)
+    tok = Tokenizer.fit(f, layout)
     tok.save(tmp_path / "t.json")
     tok2 = Tokenizer.load(tmp_path / "t.json")
+    assert tok2.layout.name == layout and tok2.tick == TICK
     assert np.array_equal(tok.encode(f), tok2.encode(f))
-    assert tok2.tick == TICK
 
 
+def test_load_phase1_v3_file(tmp_path: Path) -> None:
+    f = replay(random_stream(seed=3)).frame
+    Tokenizer.fit(f, "mid_block").save(tmp_path / "t.json")
+    d = json.loads((tmp_path / "t.json").read_text())
+    d["version"] = 3
+    del d["layout"]  # Phase 1 files have no layout key
+    (tmp_path / "v3.json").write_text(json.dumps(d))
+    assert Tokenizer.load(tmp_path / "v3.json").layout.name == "mid_block"
+
+
+@pytest.mark.parametrize("layout", ALL)
 @pytest.mark.parametrize("sparse", [True, False])
-def test_simulator_reproduces_real_tokens(sparse: bool) -> None:
+def test_simulator_reproduces_real_tokens(layout: str, sparse: bool) -> None:
     """Decoding the tokens of a real stream must rebuild the same top of book at every
-    message end (prices are lossless near the mid; sizes are sampled, so only prices and the
-    book's shape are compared)."""
+    message end (prices are lossless near the touch; sizes are sampled)."""
     ev = random_stream(n_msgs=600, seed=4, sparse=sparse)
     r = replay(ev)
     f = r.frame
     cut = int(f["ts_ns"][f.height // 2])
     train = f.filter(pl.col("ts_ns") < cut)
     test = f.filter(pl.col("ts_ns") >= cut)
-    tok = Tokenizer.fit(train)
+    tok = Tokenizer.fit(train, layout)
     sim = Simulator(tok, book_at(ev, cut), int(train["ts_ns"][-1]))
-    for row in tok.encode(test, prev_ts=int(train["ts_ns"][-1])).reshape(-1, 6):
+    tpe = tok.tokens_per_event
+    for row in tok.encode(test, prev_ts=int(train["ts_ns"][-1])).reshape(-1, tpe):
         sim.step(row)
     # decoded timestamps are sampled from dt bins, so compare message by message: the
     # decoded stream's first state is its starting snapshot

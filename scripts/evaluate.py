@@ -5,7 +5,7 @@ uv run python scripts/evaluate.py --data ~/counterflow-data/run-2026-12-21 --run
 Rows of the report, each compared with the real held-out window [24, 30) min:
 - noise floor : real [18, 24) min (two real windows; nothing can be expected to beat this)
 - tokenizer   : the real held-out tokens decoded by the Simulator (ceiling of the encoding)
-- model       : EventGPT continuations of the last 170 real events before minute 24
+- model       : EventGPT continuations of the last 170 real events (ctx) before minute 24
 - hawkes      : Hawkes message arrivals with i.i.d. train marks
 Generated rows have several independent streams; the report gives the mean and std.
 """
@@ -86,7 +86,8 @@ def main() -> None:
 
     with open(args.run / "hawkes.pkl", "rb") as fh:
         hk_d = pickle.load(fh)
-    hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin)
+    hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin,
+                        tok.layout)
     rng = np.random.default_rng(args.seed)
     name = "hawkes"
     rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []

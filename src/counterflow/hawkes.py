@@ -15,12 +15,13 @@ The tokens are decoded by the same Simulator as the model's, so both are scored 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import minimize
 
-from counterflow.tokenizer import TOKENS_PER_EVENT, VOCAB
+from counterflow.tokenizer import Layout
 
 
 @dataclass
@@ -88,33 +89,36 @@ class HawkesBaseline:
     """Hawkes message arrivals + i.i.d. train marks, emitted as model-compatible tokens."""
 
     def __init__(self, params: HawkesParams, group_sizes: np.ndarray, marks: np.ndarray,
-                 dt_bin_of_ns: object) -> None:
+                 dt_bin_of_ns: Callable[[np.ndarray], np.ndarray], layout: Layout) -> None:
         self.params = params
         self.group_sizes = group_sizes  # events per message in train
-        self.marks = marks  # (N, 5) train tokens without dt
-        self.dt_bin_of_ns = dt_bin_of_ns  # callable: ns array -> dt bin index
+        self.marks = marks  # (N, tokens_per_event - 1) train tokens without dt
+        self.dt_bin_of_ns = dt_bin_of_ns  # ns array -> dt bin index
+        self.layout = layout
 
     @classmethod
-    def fit_tokens(cls, tokens: np.ndarray, ts_ns: np.ndarray, dt_bin: object) -> HawkesBaseline:
-        """tokens: (N*6,) train tokens; ts_ns: (N,) event exchange times."""
-        ev = tokens.reshape(-1, TOKENS_PER_EVENT)
+    def fit_tokens(cls, tokens: np.ndarray, ts_ns: np.ndarray,
+                   dt_bin: Callable[[np.ndarray], np.ndarray], layout: Layout) -> HawkesBaseline:
+        """tokens: (N * tokens_per_event,) train tokens; ts_ns: (N,) event exchange times."""
+        ev = tokens.reshape(-1, layout.tokens_per_event)
         starts = np.flatnonzero(np.diff(ts_ns, prepend=ts_ns[0] - 1) > 0)
         group_t = (ts_ns[starts] - ts_ns[0]) / 1e9
         params = fit(group_t, horizon=(ts_ns[-1] - ts_ns[0]) / 1e9)
         sizes = np.diff(np.append(starts, len(ts_ns)))
-        return cls(params, sizes, ev[:, :5].copy(), dt_bin)
+        return cls(params, sizes, ev[:, :-1].copy(), dt_bin, layout)
 
     def generate(self, horizon_s: float, rng: np.random.Generator) -> np.ndarray:
-        """Token stream covering horizon_s seconds, shape (M*6,)."""
+        """Token stream covering horizon_s seconds, shape (M * tokens_per_event,)."""
         arrivals = simulate(self.params, horizon_s, rng)
         gaps_ns = np.diff(arrivals, prepend=0.0) * 1e9
         gaps_ns = np.maximum(gaps_ns.astype(np.int64), 1)
         n_per = rng.choice(self.group_sizes, size=len(arrivals))
         total = int(n_per.sum())
-        out = np.empty((total, TOKENS_PER_EVENT), dtype=np.int64)
-        out[:, :5] = self.marks[rng.integers(len(self.marks), size=total)]
-        dt_tok = np.full(total, VOCAB.dt0, dtype=np.int64)  # dt == 0 inside a message
+        dt0 = self.layout.dt0
+        out = np.empty((total, self.layout.tokens_per_event), dtype=np.int64)
+        out[:, :-1] = self.marks[rng.integers(len(self.marks), size=total)]
+        dt_tok = np.full(total, dt0, dtype=np.int64)  # dt == 0 inside a message
         first = np.concatenate([[0], np.cumsum(n_per)[:-1]])
-        dt_tok[first] = VOCAB.dt0 + self.dt_bin_of_ns(gaps_ns)  # type: ignore[operator]
-        out[:, 5] = dt_tok
+        dt_tok[first] = dt0 + self.dt_bin_of_ns(gaps_ns)
+        out[:, -1] = dt_tok
         return out.reshape(-1)

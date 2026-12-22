@@ -1,27 +1,25 @@
-"""Event tokenizer: 6 tokens per event. Full vocabulary and rationale: docs/tokenizer.md.
+"""Event tokenizers. Full vocabularies and the measurements behind them: docs/tokenizer.md.
 
-    [type] [side] [level_hi] [level_lo] [size] [dt]
+Two layouts share size/dt binning, far-level reservoirs and the book-aware decoder:
 
-- type : ADD / INC / DEC / DEL, derived by diffing against the book (counterflow.book).
-- side : BID / ASK.
-- level: signed ticks from the reference mid, m = ceil(|2p - mid2| / (2 tick)) * sign(p - mid),
-         where the reference mid is the book at the end of the previous timestamp group.
-         |m| < 65536 is lossless: level_hi = (sign, |m| // 256), level_lo = |m| % 256.
-         Beyond that, level_hi is one of the far log bins per sign and level_lo is 0.
-         Lossless matters: Coinbase books are sparse near the touch, and a level placed a few
-         ticks off its real price becomes the touch once the mid walks onto it (measured in
-         docs/tokenizer.md: binned prices turned a 1-tick median spread into 29 ticks).
-- size : |size change| in fixed-point units, log-quantile bins fitted on train.
-- dt   : exchange-time delta to the previous event: one token for 0 (same message), then
-         log-quantile bins fitted on train.
+- `MidBlock` (Phase 1, 6 tokens): [type] [side] [level_hi] [level_lo] [size] [dt]
+  level = signed ticks from the reference mid, lossless to +/-65,535 as a 256-tick block plus
+  a fine offset inside it.
+- `Touch` (Phase 2, 5 tokens): [kind] [level] [level_fine] [size] [dt]
+  kind = type x side in one token. level = signed ticks from the *same-side best* of the
+  reference book (0 = at the touch, < 0 = inside the spread, > 0 = deeper). Offsets in
+  [-64, 447] are one exact `level` token, and `level_fine` is then the NULL token. Beyond
+  that, `level` is a coarse 256-tick block (or a far bin) and `level_fine` the offset inside it.
 
-Size, dt and far-level bins lose information. Decoding samples a value from a reservoir of
-train values that fell in the same bin, so marginals survive; see `Simulator`.
+Both are lossless to 65,535 ticks; Phase 1 showed that binned prices make the decoded book
+drift (docs/tokenizer.md). The reference book is the book at the end of the previous
+timestamp group, see counterflow.book.replay.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,17 +28,15 @@ import polars as pl
 
 from counterflow.book import ASK, BID, Book, EventType
 
-TOKENS_PER_EVENT = 6
-FIELDS = ("type", "side", "level_hi", "level_lo", "size", "dt")
 N_TYPES = 4
 N_SIDES = 2
-LO = 256  # level_lo radix
-N_COARSE = 256  # level_hi coarse values per sign: |m| < LO * N_COARSE = 65536 is exact
+LO = 256  # fine radix
+N_COARSE = 256  # coarse blocks per sign: |offset| < 65536 is lossless
 EXACT_MAX = LO * N_COARSE
 FAR_BINS = 12
 FAR_MAX = 2**23  # ticks; the last far bin is open-ended
 FAR_EDGES = np.unique(np.round(np.geomspace(EXACT_MAX, FAR_MAX, FAR_BINS)).astype(np.int64))
-N_HI = 2 * (N_COARSE + len(FAR_EDGES))  # per sign: coarse values, then far bins
+N_FAR = len(FAR_EDGES)
 N_SIZE_BINS = 32
 N_DT_BINS = 32  # includes the dt == 0 token
 RESERVOIR = 512
@@ -48,27 +44,7 @@ RESERVOIR = 512
 PAD, BOS = 0, 1
 N_SPECIAL = 2
 
-
-@dataclass(frozen=True)
-class Vocab:
-    """Token id layout. Each field owns a contiguous range."""
-
-    type0: int = N_SPECIAL
-    side0: int = type0 + N_TYPES
-    hi0: int = side0 + N_SIDES
-    lo0: int = hi0 + N_HI
-    size0: int = lo0 + LO
-    dt0: int = size0 + N_SIZE_BINS
-    size: int = dt0 + N_DT_BINS
-
-    def ranges(self) -> list[tuple[int, int]]:
-        """Token range [lo, hi) allowed at each of the 6 positions of an event."""
-        return [(self.type0, self.side0), (self.side0, self.hi0), (self.hi0, self.lo0),
-                (self.lo0, self.size0), (self.size0, self.dt0), (self.dt0, self.size)]
-
-
-VOCAB = Vocab()
-_PER_SIGN = N_COARSE + len(FAR_EDGES)
+SampleFar = Callable[[int], int]  # far bin index -> magnitude in ticks
 
 
 def tick_offset(price: np.ndarray, mid2: np.ndarray, tick: int) -> np.ndarray:
@@ -85,49 +61,208 @@ def price_from_tick_offset(m: int, mid2: int, tick: int) -> int:
     return lo + m * tick if m > 0 else lo + (m + 1) * tick
 
 
+def touch_offset(price: np.ndarray, side: np.ndarray, best_bid: np.ndarray,
+                 best_ask: np.ndarray, tick: int) -> np.ndarray:
+    """Signed ticks from the same-side best: bids (bb - p), asks (p - ba)."""
+    return np.where(side == BID, best_bid - price, price - best_ask) // tick
+
+
+def price_from_touch_offset(d: int, side: int, best_bid: int, best_ask: int, tick: int) -> int:
+    return best_bid - d * tick if side == BID else best_ask + d * tick
+
+
 def _far_bin(mag: np.ndarray) -> np.ndarray:
-    return np.clip(np.searchsorted(FAR_EDGES, mag, side="right") - 1, 0, len(FAR_EDGES) - 1)
+    return np.clip(np.searchsorted(FAR_EDGES, mag, side="right") - 1, 0, N_FAR - 1)
 
 
-def level_tokens(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Signed tick offsets -> (level_hi, level_lo) token ids."""
-    mag = np.abs(m)
-    neg = (m < 0).astype(np.int64)
-    exact = mag < EXACT_MAX
-    hi_idx = np.where(exact, mag // LO, N_COARSE + _far_bin(mag))
-    hi = VOCAB.hi0 + neg * _PER_SIGN + hi_idx
-    lo = VOCAB.lo0 + np.where(exact, mag % LO, 0)
-    return hi, lo
+def _ref_book(frame: pl.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    mid2, spread = frame["mid2"].to_numpy(), frame["spread"].to_numpy()
+    return (mid2 - spread) // 2, (mid2 + spread) // 2
 
 
-def far_bin_of(hi_token: int) -> int | None:
-    """Far-bin index if a level_hi token is a far bin, else None."""
-    idx = (hi_token - VOCAB.hi0) % _PER_SIGN
-    return idx - N_COARSE if idx >= N_COARSE else None
+class Layout:
+    """Token layout of one event. The last two positions are always [size] [dt]."""
+
+    name: str
+    fields: tuple[str, ...]
+    vocab_size: int
+    size0: int
+    dt0: int
+
+    @property
+    def tokens_per_event(self) -> int:
+        return len(self.fields)
+
+    def ranges(self) -> list[tuple[int, int]]:
+        """Token range [lo, hi) allowed at each position, unconditionally."""
+        raise NotImplementedError
+
+    def conditional(self) -> dict[int, tuple[Callable[[int], int], list[tuple[int, int]]]]:
+        """Positions whose valid range depends on the previous token:
+        position -> (class of the previous token, allowed range per class)."""
+        return {}
+
+    def far_magnitudes(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        """|offset| of every event whose level falls in a far bin (for the reservoirs)."""
+        raise NotImplementedError
+
+    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        """(N, tokens_per_event - 2) tokens: everything before [size] [dt]."""
+        raise NotImplementedError
+
+    def decode_head(self, head: tuple[int, ...], bb: int, ba: int, tick: int,
+                    sample_far: SampleFar) -> tuple[int, int, int]:
+        """(event type, side, price) of an event from its head tokens."""
+        raise NotImplementedError
+
+
+class MidBlock(Layout):
+    """Phase 1: [type] [side] [level_hi] [level_lo] [size] [dt]; ids unchanged from Phase 1."""
+
+    name = "mid_block"
+    fields = ("type", "side", "level_hi", "level_lo", "size", "dt")
+    type0 = N_SPECIAL
+    side0 = type0 + N_TYPES
+    hi0 = side0 + N_SIDES
+    per_sign = N_COARSE + N_FAR
+    lo0 = hi0 + 2 * per_sign
+    size0 = lo0 + LO
+    dt0 = size0 + N_SIZE_BINS
+    vocab_size = dt0 + N_DT_BINS
+
+    def ranges(self) -> list[tuple[int, int]]:
+        return [(self.type0, self.side0), (self.side0, self.hi0), (self.hi0, self.lo0),
+                (self.lo0, self.size0), (self.size0, self.dt0), (self.dt0, self.vocab_size)]
+
+    def conditional(self) -> dict[int, tuple[Callable[[int], int], list[tuple[int, int]]]]:
+        def is_far(tok: int) -> int:
+            return int((tok - self.hi0) % self.per_sign >= N_COARSE)
+
+        return {3: (is_far, [(self.lo0, self.size0), (self.lo0, self.lo0 + 1)])}
+
+    def far_magnitudes(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        m = np.abs(tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), tick))
+        return m[m >= EXACT_MAX]
+
+    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        m = tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), tick)
+        mag = np.abs(m)
+        exact = mag < EXACT_MAX
+        hi = self.hi0 + (m < 0) * self.per_sign + np.where(exact, mag // LO,
+                                                           N_COARSE + _far_bin(mag))
+        lo = self.lo0 + np.where(exact, mag % LO, 0)
+        return np.stack([self.type0 + frame["type"].to_numpy(),
+                         self.side0 + frame["side"].to_numpy(), hi, lo], axis=1)
+
+    def decode_head(self, head: tuple[int, ...], bb: int, ba: int, tick: int,
+                    sample_far: SampleFar) -> tuple[int, int, int]:
+        t_type, t_side, t_hi, t_lo = head
+        idx = t_hi - self.hi0
+        sign = -1 if idx >= self.per_sign else 1
+        idx %= self.per_sign
+        mag = idx * LO + (t_lo - self.lo0) if idx < N_COARSE else sample_far(idx - N_COARSE)
+        return (t_type - self.type0, t_side - self.side0,
+                price_from_tick_offset(sign * mag, bb + ba, tick))
+
+
+class Touch(Layout):
+    """Phase 2: [kind] [level] [level_fine] [size] [dt]."""
+
+    name = "touch"
+    fields = ("kind", "level", "level_fine", "size", "dt")
+    EXACT_LO, EXACT_HI = -64, 447  # one-token offsets, inclusive
+    n_exact = EXACT_HI - EXACT_LO + 1
+    kind0 = N_SPECIAL
+    level0 = kind0 + N_TYPES * N_SIDES
+    coarse0 = level0 + n_exact
+    far0 = coarse0 + 2 * N_COARSE
+    fine0 = far0 + 2 * N_FAR
+    null_fine = fine0 + LO
+    size0 = null_fine + 1
+    dt0 = size0 + N_SIZE_BINS
+    vocab_size = dt0 + N_DT_BINS
+
+    def ranges(self) -> list[tuple[int, int]]:
+        return [(self.kind0, self.level0), (self.level0, self.fine0),
+                (self.fine0, self.size0), (self.size0, self.dt0), (self.dt0, self.vocab_size)]
+
+    def conditional(self) -> dict[int, tuple[Callable[[int], int], list[tuple[int, int]]]]:
+        def needs_fine(tok: int) -> int:
+            return int(self.coarse0 <= tok < self.far0)
+
+        return {2: (needs_fine, [(self.null_fine, self.size0), (self.fine0, self.null_fine)])}
+
+    def offsets(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        bb, ba = _ref_book(frame)
+        return touch_offset(frame["price"].to_numpy(), frame["side"].to_numpy(), bb, ba, tick)
+
+    def far_magnitudes(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        d = np.abs(self.offsets(frame, tick))
+        return d[d >= EXACT_MAX]
+
+    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        d = self.offsets(frame, tick)
+        mag = np.abs(d)
+        neg = (d < 0).astype(np.int64)
+        exact = (d >= self.EXACT_LO) & (d <= self.EXACT_HI)
+        near = mag < EXACT_MAX
+        level = np.where(exact, self.level0 + d - self.EXACT_LO,
+                         np.where(near, self.coarse0 + neg * N_COARSE + mag // LO,
+                                  self.far0 + neg * N_FAR + _far_bin(mag)))
+        fine = np.where(~exact & near, self.fine0 + mag % LO, self.null_fine)
+        kind = self.kind0 + 2 * frame["type"].to_numpy() + frame["side"].to_numpy()
+        return np.stack([kind, level, fine], axis=1)
+
+    def decode_head(self, head: tuple[int, ...], bb: int, ba: int, tick: int,
+                    sample_far: SampleFar) -> tuple[int, int, int]:
+        t_kind, t_level, t_fine = head
+        k = t_kind - self.kind0
+        etype, side = k // 2, k % 2
+        if t_level < self.coarse0:
+            d = t_level - self.level0 + self.EXACT_LO
+        elif t_level < self.far0:
+            idx = t_level - self.coarse0
+            sign = -1 if idx >= N_COARSE else 1
+            fine = t_fine - self.fine0 if t_fine < self.null_fine else 0
+            d = sign * ((idx % N_COARSE) * LO + fine)
+        else:
+            idx = t_level - self.far0
+            sign = -1 if idx >= N_FAR else 1
+            d = sign * sample_far(idx % N_FAR)
+        return etype, side, price_from_touch_offset(d, side, bb, ba, tick)
+
+
+LAYOUTS: dict[str, Layout] = {"mid_block": MidBlock(), "touch": Touch()}
 
 
 class Tokenizer:
-    def __init__(self, tick: int, size_edges: np.ndarray, dt_edges: np.ndarray,
+    def __init__(self, layout: Layout, tick: int, size_edges: np.ndarray, dt_edges: np.ndarray,
                  reservoirs: dict[str, list[list[int]]]) -> None:
+        self.layout = layout
         self.tick = int(tick)
         self.size_edges = np.asarray(size_edges, dtype=np.int64)  # inner edges
         self.dt_edges = np.asarray(dt_edges, dtype=np.int64)  # inner edges for dt > 0
         self.reservoirs = reservoirs  # field -> bin -> sorted sample of train values
 
+    @property
+    def tokens_per_event(self) -> int:
+        return self.layout.tokens_per_event
+
     @classmethod
-    def fit(cls, frame: pl.DataFrame, *, seed: int = 0) -> Tokenizer:
+    def fit(cls, frame: pl.DataFrame, layout: Layout | str = "touch", *,
+            seed: int = 0) -> Tokenizer:
         """Fit size/dt bin edges and per-bin reservoirs on a (train) replay frame."""
+        lay = LAYOUTS[layout] if isinstance(layout, str) else layout
         tick = int(np.gcd.reduce(frame["price"].to_numpy()))
         sizes = np.abs(frame["delta"].to_numpy())
         ts = frame["ts_ns"].to_numpy()
         dts = np.diff(ts, prepend=ts[0])
-        tok = cls(tick, _quantile_edges(sizes, N_SIZE_BINS),
+        tok = cls(lay, tick, _quantile_edges(sizes, N_SIZE_BINS),
                   _quantile_edges(dts[dts > 0], N_DT_BINS - 1), {})
         rng = np.random.default_rng(seed)
-        mags = np.abs(tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), tick))
-        mags = mags[mags >= EXACT_MAX]
+        far = lay.far_magnitudes(frame, tick)
         tok.reservoirs = {
-            "far": _reservoirs(mags, _far_bin(mags), len(FAR_EDGES), rng),
+            "far": _reservoirs(far, _far_bin(far), N_FAR, rng),
             "size": _reservoirs(sizes, tok.size_bin(sizes), N_SIZE_BINS, rng),
             "dt": _reservoirs(dts, tok.dt_bin(dts), N_DT_BINS, rng),
         }
@@ -140,19 +275,14 @@ class Tokenizer:
         return np.where(dt <= 0, 0, 1 + np.searchsorted(self.dt_edges, dt, side="right"))
 
     def encode(self, frame: pl.DataFrame, prev_ts: int | None = None) -> np.ndarray:
-        """Tokens for the events of a replay frame, shape (N * 6,)."""
+        """Tokens for the events of a replay frame, shape (N * tokens_per_event,)."""
         ts = frame["ts_ns"].to_numpy()
         dts = np.diff(ts, prepend=ts[0] if prev_ts is None else prev_ts)
-        m = tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), self.tick)
-        hi, lo = level_tokens(m)
-        out = np.empty((frame.height, TOKENS_PER_EVENT), dtype=np.int64)
-        out[:, 0] = VOCAB.type0 + frame["type"].to_numpy()
-        out[:, 1] = VOCAB.side0 + frame["side"].to_numpy()
-        out[:, 2] = hi
-        out[:, 3] = lo
-        out[:, 4] = VOCAB.size0 + self.size_bin(np.abs(frame["delta"].to_numpy()))
-        out[:, 5] = VOCAB.dt0 + self.dt_bin(dts)
-        return out.reshape(-1)
+        head = self.layout.encode_head(frame, self.tick)
+        size = self.layout.size0 + self.size_bin(np.abs(frame["delta"].to_numpy()))
+        dt = self.layout.dt0 + self.dt_bin(dts)
+        return np.concatenate([head, size[:, None], dt[:, None]], axis=1).astype(
+            np.int64).reshape(-1)
 
     def sample(self, fld: str, b: int, rng: np.random.Generator) -> int:
         """A value inside bin `b` of field `fld` ("far", "size", "dt") from the train reservoir."""
@@ -161,7 +291,7 @@ class Tokenizer:
             return int(res[rng.integers(len(res))])
         if fld == "far":  # bin never seen in train: uniform inside it
             lo = int(FAR_EDGES[b])
-            hi = int(FAR_EDGES[b + 1]) if b + 1 < len(FAR_EDGES) else 2 * lo
+            hi = int(FAR_EDGES[b + 1]) if b + 1 < N_FAR else 2 * lo
             return int(rng.integers(lo, hi))
         if fld == "size":
             return int(np.concatenate([[1], self.size_edges])[b])
@@ -169,16 +299,21 @@ class Tokenizer:
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps({
-            "version": 3, "tick": self.tick, "vocab_size": VOCAB.size,
-            "far_edges": FAR_EDGES.tolist(), "size_edges": self.size_edges.tolist(),
-            "dt_edges": self.dt_edges.tolist(), "reservoirs": self.reservoirs}))
+            "version": 4, "layout": self.layout.name, "tick": self.tick,
+            "vocab_size": self.layout.vocab_size, "far_edges": FAR_EDGES.tolist(),
+            "size_edges": self.size_edges.tolist(), "dt_edges": self.dt_edges.tolist(),
+            "reservoirs": self.reservoirs}))
 
     @classmethod
     def load(cls, path: str | Path) -> Tokenizer:
         d = json.loads(Path(path).read_text())
-        if d.get("version") != 3 or d["far_edges"] != FAR_EDGES.tolist():
+        version = d.get("version")
+        if version not in (3, 4) or d["far_edges"] != FAR_EDGES.tolist():
             raise ValueError(f"{path}: written by an incompatible tokenizer version")
-        return cls(d["tick"], np.array(d["size_edges"]), np.array(d["dt_edges"]),
+        layout = LAYOUTS[d.get("layout", "mid_block")]  # v3 files are Phase 1 (mid_block)
+        if d["vocab_size"] != layout.vocab_size:
+            raise ValueError(f"{path}: vocab size {d['vocab_size']} != {layout.vocab_size}")
+        return cls(layout, d["tick"], np.array(d["size_edges"]), np.array(d["dt_edges"]),
                    d["reservoirs"])
 
 
@@ -237,6 +372,7 @@ class Simulator:
         self.rows: dict[str, list[int]] = {k: [] for k in
                                            ("side", "flags", "price", "size", "exchange_ts_ns")}
         self.snapshot = self._snapshot_rows()
+        self._sample_far: SampleFar = lambda b: self.tok.sample("far", b, self.rng)
 
     def _snapshot_rows(self) -> pl.DataFrame:
         rows: dict[str, list[int]] = {k: [] for k in self.rows}
@@ -265,10 +401,10 @@ class Simulator:
         self.last_cross_side = None
 
     def step(self, tokens: np.ndarray | list[int]) -> None:
-        """Apply one event given its 6 token ids."""
-        t_type, t_side, t_hi, t_lo, t_size, t_dt = (int(x) for x in tokens)
-        etype, side = t_type - VOCAB.type0, t_side - VOCAB.side0
-        dbin = t_dt - VOCAB.dt0
+        """Apply one event given its tokens."""
+        toks = tuple(int(x) for x in tokens)
+        lay = self.tok.layout
+        dbin = toks[-1] - lay.dt0
         if dbin > 0:
             self.close_group()
             self.ts += self.tok.sample("dt", dbin, self.rng)
@@ -278,15 +414,8 @@ class Simulator:
             self.stats.one_sided += 1
             return
         self.stats.events += 1
-        hi_idx = t_hi - VOCAB.hi0
-        sign = -1 if hi_idx >= _PER_SIGN else 1
-        far = far_bin_of(t_hi)
-        if far is None:
-            mag = (hi_idx % _PER_SIGN) * LO + (t_lo - VOCAB.lo0)
-        else:
-            mag = self.tok.sample("far", far, self.rng)
-        price = price_from_tick_offset(sign * mag, bb + ba, self.tok.tick)
-        qty = max(self.tok.sample("size", t_size - VOCAB.size0, self.rng), 1)
+        etype, side, price = lay.decode_head(toks[:-2], bb, ba, self.tok.tick, self._sample_far)
+        qty = max(self.tok.sample("size", toks[-2] - lay.size0, self.rng), 1)
         prev = self.book.size_at(side, price)
         if etype == EventType.ADD:
             if prev:
