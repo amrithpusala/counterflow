@@ -1,5 +1,51 @@
 # Event tokenizer
 
+There are two layouts. `touch` (Phase 2, 5 tokens per event, 1,379-token vocabulary) is the default.
+`mid_block` (Phase 1, 6 tokens per event, 864-token vocabulary) is kept unchanged, so the Phase 1
+checkpoint still loads and can serve as the baseline. Both share the size/dt bins, the reference book
+and the decoder described below. The `touch` section comes first. Everything after it describes
+`mid_block`, as written for Phase 1.
+
+## `touch` layout (Phase 2)
+
+```
+[kind] [level] [level_fine] [size] [dt]
+```
+
+| ids         | count | field        | meaning |
+|-------------|------:|--------------|---------|
+| 0–1         | 2     | special      | `PAD`, `BOS` |
+| 2–9         | 8     | `kind`       | `2·type + side`: ADD/INC/DEC/DEL × BID/ASK |
+| 10–521      | 512   | `level`      | exact touch offset `d` in [-64, 447] (one token) |
+| 522–1033    | 512   | `level`      | sign × `|d| // 256` for other `|d| < 65,536` |
+| 1034–1057   | 24    | `level`      | far bins, 12 per sign, same edges as `mid_block` |
+| 1058–1313   | 256   | `level_fine` | `|d| mod 256` after a coarse `level` |
+| 1314        | 1     | `level_fine` | `NULL`: after an exact or far `level` (forced by the grammar mask) |
+| 1315–1346   | 32    | `size`       | as below |
+| 1347–1378   | 32    | `dt`         | as below |
+
+`d` is measured from the **same-side best of the reference book**: `best_bid − price` for bids and
+`price − best_ask` for asks. 0 means at the touch, a positive `d` is deeper in the book, and a
+negative `d` is inside the spread (or through it). Merging type and side into `kind` saves one
+token per event, so a 6-minute window is 618,050 tokens instead of 741,660 (−16.7%).
+
+**What the measurement says about `level_fine`.** Only **16.7%** of Coinbase BTC-USD events have
+`d` in [-64, 447]. Measured from the touch, `|d|` is 192 ticks at p10, 2,040 at p50 and 6,210 at
+p90 (ADD and DEL have a median of about 2,120; INC and DEC about 1,110). Most changes are to the
+deep market-maker ladder, not near the touch, so the fine token is still needed for 83% of
+events. Covering 79% with one token would need an exact range of [-64, 4096).
+
+**Oracle (lossless) check**, `scripts/oracle.py` on the 30-minute run, decoding the real held-out
+6 minutes: both layouts reproduce the best bid and ask at **100% of 6,734 messages**, with spread
+p50/p90/p99 at 1 / 1 / 44.67 ticks for real and decoded alike. Repairs (touch): 1,222 snapped,
+24 add collisions, 867 clipped DECs, 0 uncrossed.
+
+The grammar is conditional at one position: `level_fine` must be `NULL` after an exact or far
+`level`, and one of the 256 fine tokens after a coarse `level` (`Layout.conditional`, applied
+during generation).
+
+# `mid_block` layout (Phase 1)
+
 Source: `src/counterflow/tokenizer.py`. Every TickVault `BookEvent` that changes the book becomes
 **6 tokens**, always in this order:
 

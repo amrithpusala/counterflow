@@ -1,9 +1,10 @@
 import numpy as np
+import pytest
 from synth import random_stream
 
 from counterflow import hawkes
 from counterflow.book import replay
-from counterflow.tokenizer import TOKENS_PER_EVENT, VOCAB, Tokenizer
+from counterflow.tokenizer import LAYOUTS, Tokenizer
 
 
 def test_parameter_recovery() -> None:
@@ -29,12 +30,15 @@ def test_simulated_rate_matches_stationary_rate() -> None:
     assert abs(len(t) / 500.0 - 20.0) < 2.0
 
 
-def test_baseline_emits_valid_tokens() -> None:
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_baseline_emits_valid_tokens(layout: str) -> None:
     f = replay(random_stream(seed=5)).frame
-    tok = Tokenizer.fit(f)
-    hb = hawkes.HawkesBaseline.fit_tokens(tok.encode(f), f["ts_ns"].to_numpy(), tok.dt_bin)
-    x = hb.generate(20.0, np.random.default_rng(0)).reshape(-1, TOKENS_PER_EVENT)
-    for pos, (lo, hi) in enumerate(VOCAB.ranges()):
+    tok = Tokenizer.fit(f, layout)
+    lay = tok.layout
+    hb = hawkes.HawkesBaseline.fit_tokens(tok.encode(f), f["ts_ns"].to_numpy(), tok.dt_bin,
+                                          lay)
+    x = hb.generate(20.0, np.random.default_rng(0)).reshape(-1, lay.tokens_per_event)
+    for pos, (lo, hi) in enumerate(lay.ranges()):
         assert np.all((x[:, pos] >= lo) & (x[:, pos] < hi))
-    n_msgs = int((x[:, 5] != VOCAB.dt0).sum())
+    n_msgs = int((x[:, -1] != lay.dt0).sum())
     assert n_msgs > 0

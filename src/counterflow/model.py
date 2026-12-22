@@ -16,13 +16,14 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from counterflow.tokenizer import TOKENS_PER_EVENT, VOCAB
+from counterflow.tokenizer import Layout
 
 
 @dataclass
 class ModelConfig:
-    vocab_size: int = VOCAB.size
-    ctx: int = 1020  # tokens, a multiple of TOKENS_PER_EVENT (170 events)
+    vocab_size: int = 864  # defaults are Phase 1's mid_block layout, so its checkpoint loads
+    tokens_per_event: int = 6
+    ctx: int = 1020  # tokens, a multiple of tokens_per_event
     d_model: int = 256
     n_layers: int = 4
     n_heads: int = 4
@@ -93,7 +94,8 @@ class EventGPT(nn.Module):
         super().__init__()
         self.c = c
         self.tok = nn.Embedding(c.vocab_size, c.d_model)
-        self.field = nn.Embedding(TOKENS_PER_EVENT, c.d_model)
+        assert c.ctx % c.tokens_per_event == 0
+        self.field = nn.Embedding(c.tokens_per_event, c.d_model)
         self.blocks = nn.ModuleList(Block(c) for _ in range(c.n_layers))
         self.ln = nn.LayerNorm(c.d_model)
         self.head = nn.Linear(c.d_model, c.vocab_size, bias=False)
@@ -121,7 +123,7 @@ class EventGPT(nn.Module):
     def forward(self, idx: Tensor, field0: int = 0) -> Tensor:
         """idx: (B, T) tokens whose first token is field `field0`. Returns logits (B, T, V)."""
         t = idx.shape[1]
-        fields = (torch.arange(t, device=idx.device) + field0) % TOKENS_PER_EVENT
+        fields = (torch.arange(t, device=idx.device) + field0) % self.c.tokens_per_event
         x = self.tok(idx) + self.field(fields)
         cos, sin = self.cos[:t], self.sin[:t]  # type: ignore[index]
         for b in self.blocks:
@@ -138,9 +140,29 @@ class EventGPT(nn.Module):
         return self.head(self.ln(x))[:, 0]
 
 
-def field_mask(vocab: int, device: torch.device) -> Tensor:
-    """(6, V) additive mask: 0 where a token is valid at that field position, -inf elsewhere."""
-    m = torch.full((TOKENS_PER_EVENT, vocab), float("-inf"), device=device)
-    for i, (lo, hi) in enumerate(VOCAB.ranges()):
+def field_mask(layout: Layout, device: torch.device) -> Tensor:
+    """(tokens_per_event, V) additive mask: 0 where a token can appear at that position."""
+    m = torch.full((layout.tokens_per_event, layout.vocab_size), float("-inf"), device=device)
+    for i, (lo, hi) in enumerate(layout.ranges()):
         m[i, lo:hi] = 0.0
     return m
+
+
+def conditional_masks(layout: Layout, device: torch.device) -> dict[int, tuple[Tensor, Tensor]]:
+    """position -> (class of every token id (V,), additive mask per class (C, V)).
+    At such a position the valid range depends on the token just before it."""
+    out = {}
+    for pos, (classify, ranges) in layout.conditional().items():
+        cls = torch.tensor([classify(t) for t in range(layout.vocab_size)], device=device)
+        m = torch.full((len(ranges), layout.vocab_size), float("-inf"), device=device)
+        for c, (lo, hi) in enumerate(ranges):
+            m[c, lo:hi] = 0.0
+        out[pos] = (cls, m)
+    return out
+
+
+def config_for(layout: Layout, **kw: int | float) -> ModelConfig:
+    tpe = layout.tokens_per_event
+    ctx = int(kw.pop("ctx", 170 * tpe))
+    return ModelConfig(vocab_size=layout.vocab_size, tokens_per_event=tpe,
+                       ctx=ctx - ctx % tpe, **kw)  # type: ignore[arg-type]
