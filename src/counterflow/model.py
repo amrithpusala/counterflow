@@ -1,0 +1,146 @@
+"""Decoder-only transformer over event tokens.
+
+Pre-norm GPT blocks with rotary position embeddings (RoPE), plus a learned embedding of the
+field position (0-5 within an event) so the model always knows which field comes next.
+Generation uses a sliding-window KV cache: keys are cached *before* rotation and re-rotated
+by their position inside the window each step, so a stream can run far past the training
+context length.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from counterflow.tokenizer import TOKENS_PER_EVENT, VOCAB
+
+
+@dataclass
+class ModelConfig:
+    vocab_size: int = VOCAB.size
+    ctx: int = 1020  # tokens, a multiple of TOKENS_PER_EVENT (170 events)
+    d_model: int = 256
+    n_layers: int = 4
+    n_heads: int = 4
+    d_ff: int = 1024
+    dropout: float = 0.1
+
+    def to_dict(self) -> dict[str, int | float]:
+        return asdict(self)
+
+
+def rope_cache(n: int, head_dim: int, device: torch.device) -> tuple[Tensor, Tensor]:
+    inv = 1.0 / (10000 ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
+    ang = torch.outer(torch.arange(n, device=device).float(), inv)
+    return ang.cos(), ang.sin()
+
+
+def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """x: (B, H, T, D); cos/sin: (T, D/2)."""
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    return out.flatten(-2)
+
+
+class Block(nn.Module):
+    def __init__(self, c: ModelConfig) -> None:
+        super().__init__()
+        self.n_heads = c.n_heads
+        self.ln1 = nn.LayerNorm(c.d_model)
+        self.qkv = nn.Linear(c.d_model, 3 * c.d_model, bias=False)
+        self.proj = nn.Linear(c.d_model, c.d_model, bias=False)
+        self.ln2 = nn.LayerNorm(c.d_model)
+        self.ff = nn.Sequential(nn.Linear(c.d_model, c.d_ff), nn.GELU(),
+                                nn.Linear(c.d_ff, c.d_model), nn.Dropout(c.dropout))
+        self.drop = c.dropout
+
+    def _split(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        b, t, d = x.shape
+        q, k, v = self.qkv(x).split(d, dim=-1)
+        shape = (b, t, self.n_heads, d // self.n_heads)
+        return (q.view(shape).transpose(1, 2), k.view(shape).transpose(1, 2),
+                v.view(shape).transpose(1, 2))
+
+    def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+        q, k, v = self._split(self.ln1(x))
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        a = F.scaled_dot_product_attention(q, k, v, is_causal=True,
+                                           dropout_p=self.drop if self.training else 0.0)
+        x = x + self.proj(a.transpose(1, 2).flatten(2))
+        return x + self.ff(self.ln2(x))
+
+    def step(self, x: Tensor, cache: dict[str, Tensor], window: int, cos: Tensor,
+             sin: Tensor) -> Tensor:
+        """One new token per stream. x: (B, 1, D). cache holds raw (unrotated) k and v."""
+        q, k, v = self._split(self.ln1(x))
+        k_all = torch.cat([cache["k"], k], dim=2)[:, :, -window:] if "k" in cache else k
+        v_all = torch.cat([cache["v"], v], dim=2)[:, :, -window:] if "v" in cache else v
+        cache["k"], cache["v"] = k_all, v_all
+        n = k_all.shape[2]
+        q = apply_rope(q, cos[n - 1 : n], sin[n - 1 : n])
+        k_rot = apply_rope(k_all, cos[:n], sin[:n])
+        a = F.scaled_dot_product_attention(q, k_rot, v_all)
+        x = x + self.proj(a.transpose(1, 2).flatten(2))
+        return x + self.ff(self.ln2(x))
+
+
+class EventGPT(nn.Module):
+    def __init__(self, c: ModelConfig) -> None:
+        super().__init__()
+        self.c = c
+        self.tok = nn.Embedding(c.vocab_size, c.d_model)
+        self.field = nn.Embedding(TOKENS_PER_EVENT, c.d_model)
+        self.blocks = nn.ModuleList(Block(c) for _ in range(c.n_layers))
+        self.ln = nn.LayerNorm(c.d_model)
+        self.head = nn.Linear(c.d_model, c.vocab_size, bias=False)
+        self.head.weight = self.tok.weight  # tied
+        self.apply(self._init)
+        for b in self.blocks:  # GPT-2 style scaled init of residual projections
+            assert isinstance(b, Block)
+            nn.init.normal_(b.proj.weight, std=0.02 / math.sqrt(2 * c.n_layers))
+        cos, sin = rope_cache(c.ctx, c.d_model // c.n_heads, torch.device("cpu"))
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    @staticmethod
+    def _init(m: nn.Module) -> None:
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.Embedding):
+            nn.init.normal_(m.weight, std=0.02)
+
+    def n_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def forward(self, idx: Tensor, field0: int = 0) -> Tensor:
+        """idx: (B, T) tokens whose first token is field `field0`. Returns logits (B, T, V)."""
+        t = idx.shape[1]
+        fields = (torch.arange(t, device=idx.device) + field0) % TOKENS_PER_EVENT
+        x = self.tok(idx) + self.field(fields)
+        cos, sin = self.cos[:t], self.sin[:t]  # type: ignore[index]
+        for b in self.blocks:
+            x = b(x, cos, sin)
+        return self.head(self.ln(x))
+
+    @torch.no_grad()
+    def step(self, tok: Tensor, field: int, caches: list[dict[str, Tensor]]) -> Tensor:
+        """Feed one token per stream (B,), return next-token logits (B, V)."""
+        x = self.tok(tok)[:, None] + self.field.weight[field]
+        for b, cache in zip(self.blocks, caches, strict=True):
+            assert isinstance(b, Block)
+            x = b.step(x, cache, self.c.ctx, self.cos, self.sin)  # type: ignore[arg-type]
+        return self.head(self.ln(x))[:, 0]
+
+
+def field_mask(vocab: int, device: torch.device) -> Tensor:
+    """(6, V) additive mask: 0 where a token is valid at that field position, -inf elsewhere."""
+    m = torch.full((TOKENS_PER_EVENT, vocab), float("-inf"), device=device)
+    for i, (lo, hi) in enumerate(VOCAB.ranges()):
+        m[i, lo:hi] = 0.0
+    return m
