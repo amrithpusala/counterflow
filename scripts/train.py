@@ -1,0 +1,159 @@
+"""Phase 1: fit the tokenizer and Hawkes baseline, train the tiny transformer on MPS.
+
+uv run python scripts/train.py --data ~/counterflow-data/run-2026-12-21 --out runs/phase1
+
+Split (minutes from the first replayed event): tokenizer and Hawkes fit on [0, 24),
+the model trains on [0, 22) and picks its checkpoint on [22, 24); [24, 30) is held out
+for scripts/evaluate.py and touches no choice made here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pickle
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+import wandb
+
+from counterflow.data import load_events, split_by_minutes
+from counterflow.hawkes import HawkesBaseline
+from counterflow.model import EventGPT, ModelConfig
+from counterflow.tokenizer import FIELDS, TOKENS_PER_EVENT, VOCAB, Tokenizer
+
+PARTS = {"train": (0, 24), "fit": (0, 22), "val": (22, 24), "test": (24, 30)}
+
+
+def batches(tokens: torch.Tensor, ctx: int, bsz: int, gen: torch.Generator) -> torch.Tensor:
+    n_events = (len(tokens) - ctx - 1) // TOKENS_PER_EVENT
+    starts = torch.randint(0, n_events, (bsz,), generator=gen) * TOKENS_PER_EVENT
+    return torch.stack([tokens[s : s + ctx + 1] for s in starts.tolist()])
+
+
+@torch.no_grad()
+def evaluate(model: EventGPT, tokens: torch.Tensor, ctx: int, dev: torch.device) -> dict:
+    """Mean loss (nats/token) over non-overlapping windows, overall and per field."""
+    model.eval()
+    n = (len(tokens) - 1) // ctx
+    win = torch.stack([tokens[i * ctx : i * ctx + ctx + 1] for i in range(n)])
+    tot = torch.zeros(TOKENS_PER_EVENT)
+    cnt = torch.zeros(TOKENS_PER_EVENT)
+    hit = torch.zeros(TOKENS_PER_EVENT)
+    for i in range(0, n, 32):
+        b = win[i : i + 32].to(dev)
+        logits = model(b[:, :-1])
+        tgt = b[:, 1:]
+        loss = F.cross_entropy(logits.flatten(0, 1), tgt.flatten(), reduction="none")
+        field = (torch.arange(1, ctx + 1, device=dev) % TOKENS_PER_EVENT).expand_as(tgt)
+        ok = (logits.argmax(-1) == tgt).float()
+        for f in range(TOKENS_PER_EVENT):
+            m = (field == f).flatten()
+            tot[f] += loss[m].sum().cpu()
+            cnt[f] += m.sum().cpu()
+            hit[f] += ok.flatten()[m].sum().cpu()
+    model.train()
+    out = {"loss": float(tot.sum() / cnt.sum())}
+    for f, name in enumerate(FIELDS):
+        out[f"loss/{name}"] = float(tot[f] / cnt[f])
+        out[f"acc/{name}"] = float(hit[f] / cnt[f])
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", type=Path, required=True)
+    ap.add_argument("--exchange", default="coinbase")
+    ap.add_argument("--symbol", default="BTC-USD")
+    ap.add_argument("--out", type=Path, default=Path("runs/phase1"))
+    ap.add_argument("--steps", type=int, default=600)
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=6e-4)
+    ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)
+
+    t = time.time()
+    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), PARTS)
+    train = split.frame("train")
+    tok = Tokenizer.fit(train, seed=args.seed)
+    tok.save(args.out / "tokenizer.json")
+    print(f"replay + tokenizer: {time.time() - t:.1f}s, tick={tok.tick}, vocab={VOCAB.size}")
+
+    hk = HawkesBaseline.fit_tokens(tok.encode(train), train["ts_ns"].to_numpy(), tok.dt_bin)
+    with open(args.out / "hawkes.pkl", "wb") as fh:
+        pickle.dump({"params": hk.params, "group_sizes": hk.group_sizes, "marks": hk.marks}, fh)
+    print(f"hawkes: {hk.params} branching={hk.params.branching:.3g}")
+
+    fit_tok = torch.from_numpy(tok.encode(split.frame("fit")))
+    vf = split.frame("val")
+    val_tok = torch.from_numpy(tok.encode(vf, prev_ts=int(split.frame("fit")["ts_ns"][-1])))
+    counts = {k: split.frame(k).height for k in PARTS}
+    print(f"events: {counts}; tokens fit={len(fit_tok)} val={len(val_tok)}")
+
+    dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    cfg = ModelConfig()
+    model = EventGPT(cfg).to(dev)
+    print(f"model: {model.n_params():,} params on {dev}")
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95))
+    warm = 50
+
+    def lr_at(step: int) -> float:
+        if step < warm:
+            return args.lr * (step + 1) / warm
+        p = (step - warm) / max(1, args.steps - warm)
+        return args.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * p)))
+
+    run = wandb.init(project="counterflow", mode="offline", dir=str(args.out),
+                     config={**vars(args), **cfg.to_dict(), "params": model.n_params(),
+                             "events": counts, "data": str(args.data)})
+    gen = torch.Generator().manual_seed(args.seed)
+    best = float("inf")
+    history = []
+    t0 = time.time()
+    for step in range(args.steps + 1):
+        if step % args.eval_every == 0 or step == args.steps:
+            ev = evaluate(model, val_tok, cfg.ctx, dev)
+            ev["step"] = step
+            ev["elapsed_s"] = time.time() - t0
+            history.append(ev)
+            run.log({f"val/{k}": v for k, v in ev.items() if k != "step"}, step=step)
+            mark = ""
+            if ev["loss"] < best:
+                best = ev["loss"]
+                torch.save({"config": cfg.to_dict(), "state": model.state_dict(), "step": step,
+                            "val_loss": best}, args.out / "model.pt")
+                mark = " *"
+            print(f"step {step:5d} val {ev['loss']:.4f} "
+                  + " ".join(f"{f}={ev[f'loss/{f}']:.3f}" for f in FIELDS)
+                  + f" [{ev['elapsed_s']:.0f}s]{mark}", flush=True)
+        if step == args.steps:
+            break
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step)
+        b = batches(fit_tok, cfg.ctx, args.batch, gen).to(dev)
+        loss = F.cross_entropy(model(b[:, :-1]).flatten(0, 1), b[:, 1:].flatten())
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        if step % 10 == 0:
+            run.log({"train/loss": loss.item(), "lr": lr_at(step)}, step=step)
+        if step % 50 == 0:
+            print(f"step {step:5d} train {loss.item():.4f}", flush=True)
+    secs = time.time() - t0
+    summary = {"params": model.n_params(), "steps": args.steps, "train_seconds": secs,
+               "tokens_per_second": args.steps * args.batch * cfg.ctx / secs,
+               "best_val_loss": best, "history": history, "events": counts,
+               "hawkes": vars(hk.params) | {"branching": hk.params.branching}}
+    (args.out / "train_summary.json").write_text(json.dumps(summary, indent=2))
+    run.finish()
+
+
+if __name__ == "__main__":
+    main()
