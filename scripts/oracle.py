@@ -53,7 +53,7 @@ def main() -> int:
         n = min(got.height, real.height)
         same = (got["best_bid"][:n] == real["best_bid"][:n]) & (
             got["best_ask"][:n] == real["best_ask"][:n])
-        frac = float(same.mean()) if n else 0.0
+        frac = float(same.to_numpy().mean()) if n else 0.0
         gsp = (got["best_ask"] - got["best_bid"]).to_numpy()
         tpe = tok.tokens_per_event
         print(f"{name:10s} tokens/event={tpe} vocab={tok.layout.vocab_size} "
@@ -74,7 +74,7 @@ def main() -> int:
         print(f"  full mask on real events: {int((em.row >= 0).sum()):,} constrained, "
               f"violations {em.violations}, resyncs {em.resyncs} ({time.time() - t:.0f}s)")
         print(f"  invalid events/states decoding real tokens: {sim.stats.invalid()}")
-        if (got.height != real.height or frac < 1.0 or sum(em.violations.values())
+        if (got.height != real.height or frac < 1.0 or any(em.violations.values())
                 or sim.stats.invalid()):
             failed = True
     return 1 if failed else 0
