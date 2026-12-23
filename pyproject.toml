@@ -9,13 +9,25 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "crc32c>=2.9.post0",
+    "fastapi>=0.168.4",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
+    "opentelemetry-api>=1.46.2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
+    "opentelemetry-instrumentation-fastapi>=0.67b2",
+    "opentelemetry-sdk>=1.46.2",
     "polars>=2.2.0",
+    "pydantic>=2.14.4",
     "scipy>=1.18.1",
     "sortedcontainers>=2.4.0",
     "torch>=2.16.0",
+    "uvicorn[standard]>=0.58.0",
     "wandb>=0.32.0",
+]
+
+[project.optional-dependencies]
+deploy = [
+    "modal>=1.7.1",
 ]
 
 [build-system]
@@ -24,6 +36,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
