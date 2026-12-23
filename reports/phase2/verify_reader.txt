@@ -1,0 +1,109 @@
+MATCH    events/coinbase/BTC-USD/2026-12-22/22.seg records=1373230 events=1373230
+MATCH    events/coinbase/BTC-USD/2026-12-22/23.seg records=1949533 events=1949533
+MATCH    events/coinbase/BTC-USD/2026-12-23/00.seg records=1775736 events=1775736
+MATCH    events/coinbase/BTC-USD/2026-12-23/01.seg records=1620962 events=1620962
+MATCH    events/coinbase/BTC-USD/2026-12-23/02.seg records=1875906 events=1875906
+MATCH    events/coinbase/BTC-USD/2026-12-23/03.seg records=1332129 events=1332129
+MATCH    events/coinbase/BTC-USD/2026-12-23/04.seg records=1176589 events=1176589
+MATCH    events/coinbase/BTC-USD/2026-12-23/05.seg records=1053870 events=1053870
+MATCH    events/coinbase/BTC-USD/2026-12-23/06.seg records=427720 events=427720
+MATCH    events/coinbase/ETH-USD/2026-12-22/22.seg records=1049171 events=1049171
+MATCH    events/coinbase/ETH-USD/2026-12-22/23.seg records=1551315 events=1551315
+MATCH    events/coinbase/ETH-USD/2026-12-23/00.seg records=1477722 events=1477722
+MATCH    events/coinbase/ETH-USD/2026-12-23/01.seg records=1320471 events=1320471
+MATCH    events/coinbase/ETH-USD/2026-12-23/02.seg records=1493882 events=1493882
+MATCH    events/coinbase/ETH-USD/2026-12-23/03.seg records=1059033 events=1059033
+MATCH    events/coinbase/ETH-USD/2026-12-23/04.seg records=937491 events=937491
+MATCH    events/coinbase/ETH-USD/2026-12-23/05.seg records=881668 events=881668
+MATCH    events/coinbase/ETH-USD/2026-12-23/06.seg records=357739 events=357739
+MATCH    events/kraken/BTC-USD/2026-12-22/22.seg records=1261592 events=1261592
+MATCH    events/kraken/BTC-USD/2026-12-22/23.seg records=1781680 events=1781680
+MATCH    events/kraken/BTC-USD/2026-12-23/00.seg records=1573895 events=1573895
+MATCH    events/kraken/BTC-USD/2026-12-23/01.seg records=1578402 events=1578402
+MATCH    events/kraken/BTC-USD/2026-12-23/02.seg records=1681691 events=1681691
+MATCH    events/kraken/BTC-USD/2026-12-23/03.seg records=1442729 events=1442729
+MATCH    events/kraken/BTC-USD/2026-12-23/04.seg records=1211102 events=1211102
+MATCH    events/kraken/BTC-USD/2026-12-23/05.seg records=1094793 events=1094793
+MATCH    events/kraken/BTC-USD/2026-12-23/06.seg records=497900 events=497900
+MATCH    events/kraken/ETH-USD/2026-12-22/22.seg records=979143 events=979143
+MATCH    events/kraken/ETH-USD/2026-12-22/23.seg records=1495369 events=1495369
+MATCH    events/kraken/ETH-USD/2026-12-23/00.seg records=1435863 events=1435863
+MATCH    events/kraken/ETH-USD/2026-12-23/01.seg records=1391870 events=1391870
+MATCH    events/kraken/ETH-USD/2026-12-23/02.seg records=1506356 events=1506356
+MATCH    events/kraken/ETH-USD/2026-12-23/03.seg records=1342045 events=1342045
+MATCH    events/kraken/ETH-USD/2026-12-23/04.seg records=1089831 events=1089831
+MATCH    events/kraken/ETH-USD/2026-12-23/05.seg records=1001819 events=1001819
+MATCH    events/kraken/ETH-USD/2026-12-23/06.seg records=422511 events=422511
+MATCH    events/okx/BTC-USDT/2026-12-22/22.seg records=1217465 events=1217465
+MATCH    events/okx/BTC-USDT/2026-12-22/23.seg records=1682191 events=1682191
+MATCH    events/okx/BTC-USDT/2026-12-23/00.seg records=1494119 events=1494119
+MATCH    events/okx/BTC-USDT/2026-12-23/01.seg records=1426227 events=1426227
+MATCH    events/okx/BTC-USDT/2026-12-23/02.seg records=1560588 events=1560588
+MATCH    events/okx/BTC-USDT/2026-12-23/03.seg records=1157795 events=1157795
+MATCH    events/okx/BTC-USDT/2026-12-23/04.seg records=932980 events=932980
+MATCH    events/okx/BTC-USDT/2026-12-23/05.seg records=842584 events=842584
+MATCH    events/okx/BTC-USDT/2026-12-23/06.seg records=328343 events=328343
+MATCH    events/okx/ETH-USDT/2026-12-22/22.seg records=713086 events=713086
+MATCH    events/okx/ETH-USDT/2026-12-22/23.seg records=913060 events=913060
+MATCH    events/okx/ETH-USDT/2026-12-23/00.seg records=876924 events=876924
+MATCH    events/okx/ETH-USDT/2026-12-23/01.seg records=784564 events=784564
+MATCH    events/okx/ETH-USDT/2026-12-23/02.seg records=918585 events=918585
+MATCH    events/okx/ETH-USDT/2026-12-23/03.seg records=722030 events=722030
+MATCH    events/okx/ETH-USDT/2026-12-23/04.seg records=628026 events=628026
+MATCH    events/okx/ETH-USDT/2026-12-23/05.seg records=567149 events=567149
+MATCH    events/okx/ETH-USDT/2026-12-23/06.seg records=248109 events=248109
+MATCH    raw/coinbase/BTC-USD/2026-12-22/22.seg records=1891
+MATCH    raw/coinbase/BTC-USD/2026-12-22/23.seg records=3562
+MATCH    raw/coinbase/BTC-USD/2026-12-23/00.seg records=3551
+MATCH    raw/coinbase/BTC-USD/2026-12-23/01.seg records=3591
+MATCH    raw/coinbase/BTC-USD/2026-12-23/02.seg records=3592
+MATCH    raw/coinbase/BTC-USD/2026-12-23/03.seg records=3592
+MATCH    raw/coinbase/BTC-USD/2026-12-23/04.seg records=3534
+MATCH    raw/coinbase/BTC-USD/2026-12-23/05.seg records=3349
+MATCH    raw/coinbase/BTC-USD/2026-12-23/06.seg records=1613
+MATCH    raw/coinbase/ETH-USD/2026-12-22/22.seg records=1882
+MATCH    raw/coinbase/ETH-USD/2026-12-22/23.seg records=3561
+MATCH    raw/coinbase/ETH-USD/2026-12-23/00.seg records=3554
+MATCH    raw/coinbase/ETH-USD/2026-12-23/01.seg records=3591
+MATCH    raw/coinbase/ETH-USD/2026-12-23/02.seg records=3593
+MATCH    raw/coinbase/ETH-USD/2026-12-23/03.seg records=3592
+MATCH    raw/coinbase/ETH-USD/2026-12-23/04.seg records=3553
+MATCH    raw/coinbase/ETH-USD/2026-12-23/05.seg records=3355
+MATCH    raw/coinbase/ETH-USD/2026-12-23/06.seg records=1599
+MATCH    raw/kraken/BTC-USD/2026-12-22/22.seg records=1892
+MATCH    raw/kraken/BTC-USD/2026-12-22/23.seg records=3560
+MATCH    raw/kraken/BTC-USD/2026-12-23/00.seg records=3549
+MATCH    raw/kraken/BTC-USD/2026-12-23/01.seg records=3591
+MATCH    raw/kraken/BTC-USD/2026-12-23/02.seg records=3592
+MATCH    raw/kraken/BTC-USD/2026-12-23/03.seg records=3592
+MATCH    raw/kraken/BTC-USD/2026-12-23/04.seg records=3552
+MATCH    raw/kraken/BTC-USD/2026-12-23/05.seg records=3338
+MATCH    raw/kraken/BTC-USD/2026-12-23/06.seg records=1613
+MATCH    raw/kraken/ETH-USD/2026-12-22/22.seg records=1863
+MATCH    raw/kraken/ETH-USD/2026-12-22/23.seg records=3548
+MATCH    raw/kraken/ETH-USD/2026-12-23/00.seg records=3549
+MATCH    raw/kraken/ETH-USD/2026-12-23/01.seg records=3591
+MATCH    raw/kraken/ETH-USD/2026-12-23/02.seg records=3592
+MATCH    raw/kraken/ETH-USD/2026-12-23/03.seg records=3592
+MATCH    raw/kraken/ETH-USD/2026-12-23/04.seg records=3532
+MATCH    raw/kraken/ETH-USD/2026-12-23/05.seg records=3320
+MATCH    raw/kraken/ETH-USD/2026-12-23/06.seg records=1597
+MATCH    raw/okx/BTC-USDT/2026-12-22/22.seg records=1863
+MATCH    raw/okx/BTC-USDT/2026-12-22/23.seg records=3562
+MATCH    raw/okx/BTC-USDT/2026-12-23/00.seg records=3560
+MATCH    raw/okx/BTC-USDT/2026-12-23/01.seg records=3591
+MATCH    raw/okx/BTC-USDT/2026-12-23/02.seg records=3592
+MATCH    raw/okx/BTC-USDT/2026-12-23/03.seg records=3592
+MATCH    raw/okx/BTC-USDT/2026-12-23/04.seg records=3532
+MATCH    raw/okx/BTC-USDT/2026-12-23/05.seg records=3347
+MATCH    raw/okx/BTC-USDT/2026-12-23/06.seg records=1597
+MATCH    raw/okx/ETH-USDT/2026-12-22/22.seg records=1875
+MATCH    raw/okx/ETH-USDT/2026-12-22/23.seg records=3562
+MATCH    raw/okx/ETH-USDT/2026-12-23/00.seg records=3559
+MATCH    raw/okx/ETH-USDT/2026-12-23/01.seg records=3591
+MATCH    raw/okx/ETH-USDT/2026-12-23/02.seg records=3592
+MATCH    raw/okx/ETH-USDT/2026-12-23/03.seg records=3592
+MATCH    raw/okx/ETH-USDT/2026-12-23/04.seg records=3539
+MATCH    raw/okx/ETH-USDT/2026-12-23/05.seg records=3318
+MATCH    raw/okx/ETH-USDT/2026-12-23/06.seg records=1597
+segments=108 mismatches=0 bytes=4388195983
