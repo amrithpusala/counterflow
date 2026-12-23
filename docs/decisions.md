@@ -1,24 +1,9 @@
 # Decisions and roadmap
 
-## Handoff (2026-12-23, serve-api)
+## Status (2026-12-23)
 
-State: PR #2 (`serve-api` -> `phase2`) is open, CI green, deliberately **not merged**. 130 tests,
-ruff, mypy and the fidelity gate all pass on this branch. Nothing is deployed or running.
-
-Next, in order:
-1. Wait until `phase2` is merged to `main`. Do not merge PR #2 into `phase2`: its owner rebases
-   and pushes that branch. (Last seen: remote `phase2` 90aa0e8, `main` 887abed, not merged.)
-2. Retarget PR #2 to `main` (`gh pr edit 2 --base main`), `git rebase origin/main` on
-   `serve-api` (the Phase 1 report commit may drop out), re-run `uv run pytest`, `ruff`, `mypy`
-   and `scripts/check_fidelity.py`, push (plain push if the rebase is a fast-forward of what is
-   pushed, otherwise ask: a force-push needs the owner's OK), then rebase-merge once CI is green.
-3. Then the ROADMAP below from item 2: Docker build, real-model impact run (CPU), Hawkes
-   impact, API hardening. Item 6, the Modal deploy, needs the owner.
-
-Rules: 3-6 commits a day, rebase-merge, no empty or backdated commits. `git user.email` is the
-GitHub noreply address (set in the shared repo config). Serving and evals stay on CPU while a
-training session uses the GPU. When phase 2 lands on `main`, tell the owner it is a good time
-to `/clear`.
+`phase2` and `serve-api` (PRs #3 and #2) are on `main`. One session now owns the whole
+ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged.
 
 ## Decisions
 
@@ -45,14 +30,14 @@ to `/clear`.
 
 ## ROADMAP (remaining, in order)
 
-1. **Land PR #2.** Do not merge it into `phase2`: the other session will rebase and push
-   `phase2`, so merging now would conflict. Leave it open. Once `phase2` is merged to `main`,
-   retarget PR #2 to `main`, rebase `serve-api` onto it (the extra Phase 1 report commit
-   drops out if it is already there), and rebase-merge.
+1. Fix the events-per-message excess: generated messages carry about 3x the real events,
+   at the right message rate (`reports/spread`). Candidate: a position-in-message input,
+   warm-started like the spread feature. Then run the 3-window eval of the best model.
 2. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
    daemon was not running when the image was written.
-3. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU) once training finishes, commit
+3. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit
    `reports/impact-phase2/`, and add it to the fidelity baseline if it carries metrics.
+   `rollout.py` must feed the spread feature before it can serve a model that has one.
 4. Hawkes baseline through the same impact harness (a `PairedSimulator` for it), for the
    model-vs-baseline comparison.
 5. API hardening before any public URL: auth, request-size limits, rate limiting.
