@@ -1,5 +1,25 @@
 # Decisions and roadmap
 
+## Handoff (2026-12-23, serve-api)
+
+State: PR #2 (`serve-api` -> `phase2`) is open, CI green, deliberately **not merged**. 130 tests,
+ruff, mypy and the fidelity gate all pass on this branch. Nothing is deployed or running.
+
+Next, in order:
+1. Wait until `phase2` is merged to `main`. Do not merge PR #2 into `phase2`: its owner rebases
+   and pushes that branch. (Last seen: remote `phase2` 90aa0e8, `main` 887abed, not merged.)
+2. Retarget PR #2 to `main` (`gh pr edit 2 --base main`), `git rebase origin/main` on
+   `serve-api` (the Phase 1 report commit may drop out), re-run `uv run pytest`, `ruff`, `mypy`
+   and `scripts/check_fidelity.py`, push (plain push if the rebase is a fast-forward of what is
+   pushed, otherwise ask: a force-push needs the owner's OK), then rebase-merge once CI is green.
+3. Then the ROADMAP below from item 2: Docker build, real-model impact run (CPU), Hawkes
+   impact, API hardening. Item 6, the Modal deploy, needs the owner.
+
+Rules: 3-6 commits a day, rebase-merge, no empty or backdated commits. `git user.email` is the
+GitHub noreply address (set in the shared repo config). Serving and evals stay on CPU while a
+training session uses the GPU. When phase 2 lands on `main`, tell the owner it is a good time
+to `/clear`.
+
 ## Decisions
 
 - **2026-12-23, serving branch is stacked on `phase2`.** The full book mask exists only on
