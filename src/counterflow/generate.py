@@ -67,8 +67,7 @@ class LevelConstraint:
                                                          EventType.DEL)
                if len(book.sides[sd]) <= (1 if et == EventType.DEL else 0)}
         for sd in (BID, ASK):  # a DEC leaves at least 1 unit, so it needs a level of >= 2
-            if (EventType.DEC, sd) not in bad and not any(
-                    q >= 2 for q in book.sides[sd].values()):
+            if (EventType.DEC, sd) not in bad and not (book.arrays(sd)[1] >= 2).any():
                 bad.add((EventType.DEC, sd))
         if not bad:
             return []
@@ -90,9 +89,8 @@ class LevelConstraint:
         etype, side = lay.prefix_kind(prefix)
         if etype == EventType.ADD and self.mask != "full":
             return None
-        keys = np.fromiter(sim.book.sides[side].keys(), dtype=np.int64)
+        keys, sizes = sim.book.arrays(side)
         if etype == EventType.DEC and self.mask == "full":  # a DEC of a 1-unit level is a no-op
-            sizes = np.fromiter(sim.book.sides[side].values(), dtype=np.int64)
             keys = keys[sizes >= 2]
         bb_b, ba_b, rm_side, rm_lo, rm_hi = sim.ref_if_new_group()
         refs = []

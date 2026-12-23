@@ -550,7 +550,7 @@ class Simulator:
         p = self._pending
         if p is not None and self.mask != "none" and p[0] != EventType.ADD:
             _, side, bb, ba = p
-            prices = np.fromiter(self.book.sides[side].keys(), dtype=np.int64)
+            prices = self.book.arrays(side)[0]
             off = self.tok.layout.price_offsets(prices, side, bb, ba, self.tok.tick)
             mags = np.abs(off)
             ok = (np.sign(off) == sign) & (mags >= EXACT_MAX) & (_far_bin(mags) == b)
