@@ -100,7 +100,16 @@ def test_layout_ids_are_disjoint_and_cover_vocab() -> None:
         assert len(ranges) == lay.tokens_per_event
         ids = np.concatenate([np.arange(lo, hi) for lo, hi in ranges])
         assert len(ids) == len(set(ids.tolist())) == lay.vocab_size - 2
-        assert ranges[-2] == (lay.size0, lay.dt0) and ranges[-1][0] == lay.dt0
+        assert ranges[lay.size_pos] == (lay.size0, lay.dt0)
+        assert ranges[lay.dt_pos][0] == lay.dt0
+
+
+def test_touch_dt_is_touch_with_dt_first() -> None:
+    f = replay(random_stream(seed=1)).frame
+    a = Tokenizer.fit(f, "touch").encode(f).reshape(-1, 5)
+    b = Tokenizer.fit(f, "touch_dt").encode(f).reshape(-1, 5)
+    assert np.array_equal(b, a[:, [4, 0, 1, 2, 3]])
+    assert LAYOUTS["touch_dt"].dt_pos == 0 and LAYOUTS["touch_dt"].level_pos == (2, 3)
 
 
 def test_phase1_ids_unchanged() -> None:
@@ -128,10 +137,10 @@ def test_encode_ranges_and_grammar(layout: str) -> None:
         for prev, tokv in zip(x[:, pos - 1], x[:, pos], strict=True):
             lo, hi = ranges[classify(int(prev))]
             assert lo <= tokv < hi
-    assert x[:, -2].max() - lay.size0 < N_SIZE_BINS
-    assert x[:, -1].max() - lay.dt0 < N_DT_BINS
+    assert x[:, lay.size_pos].max() - lay.size0 < N_SIZE_BINS
+    assert x[:, lay.dt_pos].max() - lay.dt0 < N_DT_BINS
     same = np.diff(f["ts_ns"].to_numpy(), prepend=f["ts_ns"][0]) == 0
-    assert np.array_equal(x[:, -1] == lay.dt0, same)
+    assert np.array_equal(x[:, lay.dt_pos] == lay.dt0, same)
 
 
 @pytest.mark.parametrize("layout", ALL)

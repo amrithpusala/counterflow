@@ -29,7 +29,9 @@ INVALID_KEYS = ("unmatched", "snapped", "add_collisions", "crossing_adds", "one_
                 "crossed_groups")
 
 
-def merge(rs: list[dict]) -> dict:
+def merge(rs: list[dict], concat: bool = False) -> dict:
+    """Later files add rows the first lacks. concat: files are different windows; rows of the
+    same name are pooled (std is then over windows x streams)."""
     def ren(d: dict) -> dict:
         return {RENAME.get(k, k): v for k, v in d.items()}
 
@@ -38,7 +40,15 @@ def merge(rs: list[dict]) -> dict:
         base[k] = ren(base.get(k, {}))
         for other in rs[1:]:
             for name, v in ren(other.get(k, {})).items():
-                base[k].setdefault(name, v)
+                if name not in base[k]:
+                    base[k][name] = v
+                elif concat and isinstance(v, list):
+                    base[k][name] = base[k][name] + v
+                elif concat and k == "generation":
+                    g = base[k][name]
+                    g["steps"] += v["steps"]
+                    g["seconds"] += v["seconds"]
+                    g["steps_per_second"] = g["steps"] / g["seconds"]
     return base
 
 
@@ -54,9 +64,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", type=Path, nargs="+", required=True,
                     help="results.json files; later files add their model rows to the first")
+    ap.add_argument("--concat", action="store_true",
+                    help="the files are different test windows: pool rows of the same name")
     ap.add_argument("--train", type=Path)
     args = ap.parse_args()
-    r = merge([json.loads(p.read_text()) for p in args.results])
+    r = merge([json.loads(p.read_text()) for p in args.results], args.concat)
     rows = r["rows"]
     out = []
     for key, label in (("ks", "KS statistic (0 = identical, 1 = disjoint)"),
@@ -79,12 +91,11 @@ def main() -> None:
                             f"{fmt([100 * x['del_at_touch'] for x in ss], 1)}% |"
                             if has_p else "— | — |"))
             out.append(line)
-        if "real held-out" in r["sim_stats"]:
-            rp = r["sim_stats"]["real held-out"][0]
-            if extra:
-                out.append("| real held-out | " + " | ".join("—" for _ in METRICS)
-                           + f" | 0 | {rp['del_per_add']:.2f} | "
-                           f"{100 * rp['del_at_touch']:.1f}% |")
+        if "real held-out" in r["sim_stats"] and extra:
+            rp = r["sim_stats"]["real held-out"]
+            out.append("| real held-out | " + " | ".join("—" for _ in METRICS)
+                       + f" | 0 | {fmt([x['del_per_add'] for x in rp], 2)} | "
+                       f"{fmt([100 * x['del_at_touch'] for x in rp], 1)}% |")
         out.append("")
     out.append("### Volatility clustering: mean |ACF(|r|) gap| over lags 1-30 s\n")
     out += ["| source | acf gap |", "|---|---|"]

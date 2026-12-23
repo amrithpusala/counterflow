@@ -50,10 +50,11 @@ class LevelConstraint:
         self.cands: list[tuple[str, np.ndarray, np.ndarray]] = []  # (ref, first, second)
         self.first: int | None = None
         lay = sim.tok.layout
-        self.n_prefix = lay.level_pos[0]
-        self.kinds = {(et, sd): tuple(t for _, t in lay.kind_tokens(et, sd))
+        self.kinds = {(et, sd): dict(lay.kind_tokens(et, sd))
                       for et in (EventType.ADD, EventType.INC, EventType.DEC, EventType.DEL)
                       for sd in (BID, ASK)}
+        self.last_kind_pos = max(max(v) for v in self.kinds.values())
+        self.dt_first = lay.dt_pos < lay.level_pos[0]  # reference known before the level
 
     def prefix_forbidden(self, prefix: tuple[int, ...]) -> list[int]:
         """Tokens forbidden at position len(prefix) < level_pos[0] ("full" only): those that
@@ -67,10 +68,11 @@ class LevelConstraint:
         if not bad:
             return []
         pos = len(prefix)
-        match = {k: v for k, v in self.kinds.items() if v[:pos] == prefix}
+        match = {k: v for k, v in self.kinds.items()
+                 if pos in v and all(prefix[q] == t for q, t in v.items() if q < pos)}
         ok = {v[pos] for k, v in match.items() if k not in bad}
         out = sorted({v[pos] for k, v in match.items() if k in bad} - ok)
-        if out and pos == self.n_prefix - 1:
+        if out and pos == self.last_kind_pos:
             self.stats.kind_forbidden += 1
         return out
 
@@ -92,6 +94,9 @@ class LevelConstraint:
             gone = ((keys >= rm_lo) & (keys <= rm_hi) if side == rm_side
                     else np.zeros(len(keys), bool))
             refs.append(("new", bb_b, ba_b, keys[~gone]))
+        if self.dt_first:  # dt already sampled: exactly one reference applies
+            want = "new" if prefix[lay.dt_pos] != lay.dt0 else "same"
+            refs = [r for r in refs if r[0] == want]
         for name, bb, ba, levels in refs:
             if etype != EventType.ADD:
                 if len(levels):
@@ -148,7 +153,8 @@ class LevelConstraint:
 
     def dt_rule(self, second: int) -> str | None:
         """'same' (dt must be 0), 'new' (dt must be > 0) or None (either)."""
-        if not self.cands:
+        if not self.cands or self.dt_first:
+            self.cands = []
             return None
         ok = {name for name, a, b in self.cands if np.any((a == self.first) & (b == second))}
         self.cands = []
@@ -256,7 +262,7 @@ def _generate_constrained(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, b
         logits = model.step(t.expand(n_streams), i % tpe, caches)
     assert logits is not None
     p1, p2 = lay.level_pos
-    dt_pos = tpe - 1
+    dt_pos = lay.dt_pos
     vocab = lay.vocab_size
     out: list[list[int]] = [[] for _ in range(n_streams)]
     cur: list[list[int]] = [[] for _ in range(n_streams)]

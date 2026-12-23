@@ -92,7 +92,7 @@ class HawkesBaseline:
                  dt_bin_of_ns: Callable[[np.ndarray], np.ndarray], layout: Layout) -> None:
         self.params = params
         self.group_sizes = group_sizes  # events per message in train
-        self.marks = marks  # (N, tokens_per_event - 1) train tokens without dt
+        self.marks = marks  # (N, tokens_per_event - 1) train tokens without the dt token
         self.dt_bin_of_ns = dt_bin_of_ns  # ns array -> dt bin index
         self.layout = layout
 
@@ -105,7 +105,7 @@ class HawkesBaseline:
         group_t = (ts_ns[starts] - ts_ns[0]) / 1e9
         params = fit(group_t, horizon=(ts_ns[-1] - ts_ns[0]) / 1e9)
         sizes = np.diff(np.append(starts, len(ts_ns)))
-        return cls(params, sizes, ev[:, :-1].copy(), dt_bin, layout)
+        return cls(params, sizes, np.delete(ev, layout.dt_pos, axis=1), dt_bin, layout)
 
     def generate(self, horizon_s: float, rng: np.random.Generator) -> np.ndarray:
         """Token stream covering horizon_s seconds, shape (M * tokens_per_event,)."""
@@ -115,10 +115,8 @@ class HawkesBaseline:
         n_per = rng.choice(self.group_sizes, size=len(arrivals))
         total = int(n_per.sum())
         dt0 = self.layout.dt0
-        out = np.empty((total, self.layout.tokens_per_event), dtype=np.int64)
-        out[:, :-1] = self.marks[rng.integers(len(self.marks), size=total)]
+        marks = self.marks[rng.integers(len(self.marks), size=total)]
         dt_tok = np.full(total, dt0, dtype=np.int64)  # dt == 0 inside a message
         first = np.concatenate([[0], np.cumsum(n_per)[:-1]])
         dt_tok[first] = dt0 + self.dt_bin_of_ns(gaps_ns)
-        out[:, -1] = dt_tok
-        return out.reshape(-1)
+        return np.insert(marks, self.layout.dt_pos, dt_tok, axis=1).reshape(-1)
