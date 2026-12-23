@@ -19,6 +19,8 @@ jobs:
         run: uv run ruff check .
       - name: Types
         run: uv run mypy
+      - name: Fidelity gate (committed reports vs reports/fidelity_baseline.json)
+        run: uv run python scripts/check_fidelity.py
       - name: Tests (synthetic fixtures only, no recorded data)
         run: uv run pytest
         env:

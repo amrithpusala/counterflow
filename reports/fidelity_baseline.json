@@ -1,0 +1,209 @@
+{
+  "reports": {
+    "reports/phase1/results.json": {
+      "rows": {
+        "hawkes": {
+          "acf_gap": 0.07498811759744418,
+          "inter_arrival/ks": 0.349357128496081,
+          "inter_arrival/w1_norm": 0.9098912309831872,
+          "order_size/ks": 0.050100154046226725,
+          "order_size/w1_norm": 0.02998787275033314,
+          "returns/ks": 0.3161559888579387,
+          "returns/w1_norm": 14.486893988086205,
+          "spread/ks": 0.9818055555555556,
+          "spread/w1_norm": 225.81581048077527,
+          "vol_clustering/ks": 0.9984848484848485,
+          "vol_clustering/w1_norm": 89.06446531298232
+        },
+        "model": {
+          "acf_gap": 0.11771054635326202,
+          "inter_arrival/ks": 0.03693356203463585,
+          "inter_arrival/w1_norm": 0.05323859304172456,
+          "order_size/ks": 0.0693944478949713,
+          "order_size/w1_norm": 0.044325871310417736,
+          "returns/ks": 0.4101671309192201,
+          "returns/w1_norm": 583.232150919745,
+          "spread/ks": 0.987638888888889,
+          "spread/w1_norm": 9461.949870697861,
+          "vol_clustering/ks": 0.9234848484848485,
+          "vol_clustering/w1_norm": 3248.2972146777033
+        },
+        "noise floor (real 18-24 min)": {
+          "acf_gap": 0.06447430682468831,
+          "inter_arrival/ks": 0.016770492306990903,
+          "inter_arrival/w1_norm": 0.026195622934435378,
+          "order_size/ks": 0.04482511416466742,
+          "order_size/w1_norm": 0.01785095997258734,
+          "returns/ks": 0.050139275766016705,
+          "returns/w1_norm": 0.08936384934615543,
+          "spread/ks": 0.014444444444444482,
+          "spread/w1_norm": 0.08142718382746045,
+          "vol_clustering/ks": 0.2272727272727273,
+          "vol_clustering/w1_norm": 0.3686557568633159
+        },
+        "tokenizer ceiling (real tokens)": {
+          "acf_gap": 0.021228434553213698,
+          "inter_arrival/ks": 0.00513884620851035,
+          "inter_arrival/w1_norm": 0.009232569917287076,
+          "order_size/ks": 0.03431838285882782,
+          "order_size/w1_norm": 0.02218374253873933,
+          "returns/ks": 0.01949860724233987,
+          "returns/w1_norm": 0.026026811767289635,
+          "spread/ks": 0.0016666666666665941,
+          "spread/w1_norm": 0.012634146926235486,
+          "vol_clustering/ks": 0.09393939393939399,
+          "vol_clustering/w1_norm": 0.08089031247603115
+        }
+      },
+      "window": {
+        "end_ns": 1797818206566412000,
+        "seconds": 360,
+        "start_ns": 1797817846566412000
+      }
+    },
+    "reports/phase2-masking/full/results.json": {
+      "rows": {
+        "hawkes": {
+          "acf_gap": 0.07498811759744418,
+          "inter_arrival/ks": 0.349357128496081,
+          "inter_arrival/w1_norm": 0.9098912309831872,
+          "invalid": 65817.5,
+          "order_size/ks": 0.050100154046226725,
+          "order_size/w1_norm": 0.02998787275033314,
+          "returns/ks": 0.3161559888579387,
+          "returns/w1_norm": 14.486893988086205,
+          "spread/ks": 0.9818055555555556,
+          "spread/w1_norm": 225.81581048077527,
+          "vol_clustering/ks": 0.9984848484848485,
+          "vol_clustering/w1_norm": 89.06446531298232
+        },
+        "model + full mask": {
+          "acf_gap": 0.06044601218616985,
+          "inter_arrival/ks": 0.1472090226296402,
+          "inter_arrival/w1_norm": 0.3165602842132358,
+          "invalid": 0.0,
+          "order_size/ks": 0.07682110527192991,
+          "order_size/w1_norm": 0.06816265850335679,
+          "returns/ks": 0.3175487465181059,
+          "returns/w1_norm": 2.24318111502017,
+          "spread/ks": 0.9822916666666668,
+          "spread/w1_norm": 182.1046389433447,
+          "vol_clustering/ks": 0.8999999999999999,
+          "vol_clustering/w1_norm": 9.940367794353303
+        },
+        "noise floor (real 18-24 min)": {
+          "acf_gap": 0.06447430682468831,
+          "inter_arrival/ks": 0.016770492306990903,
+          "inter_arrival/w1_norm": 0.026195622934435378,
+          "order_size/ks": 0.04482511416466742,
+          "order_size/w1_norm": 0.01785095997258734,
+          "returns/ks": 0.050139275766016705,
+          "returns/w1_norm": 0.08936384934615543,
+          "spread/ks": 0.014444444444444482,
+          "spread/w1_norm": 0.08142718382746045,
+          "vol_clustering/ks": 0.2272727272727273,
+          "vol_clustering/w1_norm": 0.3686557568633159
+        },
+        "tokenizer ceiling (real tokens)": {
+          "acf_gap": 0.026019984476016868,
+          "inter_arrival/ks": 0.005562911833492834,
+          "inter_arrival/w1_norm": 0.009550167513391064,
+          "invalid": 0.0,
+          "order_size/ks": 0.03325361203027233,
+          "order_size/w1_norm": 0.019962882863161505,
+          "returns/ks": 0.01949860724233987,
+          "returns/w1_norm": 0.032614957006018255,
+          "spread/ks": 0.0016666666666667052,
+          "spread/w1_norm": 0.015391854123331439,
+          "vol_clustering/ks": 0.08181818181818182,
+          "vol_clustering/w1_norm": 0.08088457355751032
+        }
+      },
+      "window": {
+        "end_ns": 1797818206566412000,
+        "seconds": 360,
+        "start_ns": 1797817846566412000
+      }
+    },
+    "reports/phase2-masking/results.json": {
+      "rows": {
+        "hawkes": {
+          "acf_gap": 0.07498811759744418,
+          "inter_arrival/ks": 0.349357128496081,
+          "inter_arrival/w1_norm": 0.9098912309831872,
+          "order_size/ks": 0.050100154046226725,
+          "order_size/w1_norm": 0.02998787275033314,
+          "returns/ks": 0.3161559888579387,
+          "returns/w1_norm": 14.486893988086205,
+          "spread/ks": 0.9818055555555556,
+          "spread/w1_norm": 225.81581048077527,
+          "vol_clustering/ks": 0.9984848484848485,
+          "vol_clustering/w1_norm": 89.06446531298232
+        },
+        "model": {
+          "acf_gap": 0.1079101412368097,
+          "inter_arrival/ks": 0.03713194677928486,
+          "inter_arrival/w1_norm": 0.05441406479365328,
+          "order_size/ks": 0.07115314918399274,
+          "order_size/w1_norm": 0.0449178820273277,
+          "returns/ks": 0.40668523676880225,
+          "returns/w1_norm": 525.6812501935245,
+          "spread/ks": 0.9875694444444445,
+          "spread/w1_norm": 9274.97056742093,
+          "vol_clustering/ks": 0.9234848484848485,
+          "vol_clustering/w1_norm": 2939.53844159917
+        },
+        "model + book mask": {
+          "acf_gap": 0.052902176627214234,
+          "inter_arrival/ks": 0.14988656057371255,
+          "inter_arrival/w1_norm": 0.3397680692237894,
+          "order_size/ks": 0.11190258224487706,
+          "order_size/w1_norm": 0.08622935215830757,
+          "returns/ks": 0.40807799442896936,
+          "returns/w1_norm": 13.86986123327724,
+          "spread/ks": 0.986736111111111,
+          "spread/w1_norm": 466.26058959292595,
+          "vol_clustering/ks": 0.9863636363636363,
+          "vol_clustering/w1_norm": 82.0744547370348
+        },
+        "noise floor (real 18-24 min)": {
+          "acf_gap": 0.06447430682468831,
+          "inter_arrival/ks": 0.016770492306990903,
+          "inter_arrival/w1_norm": 0.026195622934435378,
+          "order_size/ks": 0.04482511416466742,
+          "order_size/w1_norm": 0.01785095997258734,
+          "returns/ks": 0.050139275766016705,
+          "returns/w1_norm": 0.08936384934615543,
+          "spread/ks": 0.014444444444444482,
+          "spread/w1_norm": 0.08142718382746045,
+          "vol_clustering/ks": 0.2272727272727273,
+          "vol_clustering/w1_norm": 0.3686557568633159
+        },
+        "tokenizer ceiling (real tokens)": {
+          "acf_gap": 0.021228434553213698,
+          "inter_arrival/ks": 0.00513884620851035,
+          "inter_arrival/w1_norm": 0.009232569917287076,
+          "order_size/ks": 0.03431838285882782,
+          "order_size/w1_norm": 0.02218374253873933,
+          "returns/ks": 0.01949860724233987,
+          "returns/w1_norm": 0.026026811767289635,
+          "spread/ks": 0.0016666666666665941,
+          "spread/w1_norm": 0.012634146926235486,
+          "vol_clustering/ks": 0.09393939393939399,
+          "vol_clustering/w1_norm": 0.08089031247603115
+        }
+      },
+      "window": {
+        "end_ns": 1797818206566412000,
+        "seconds": 360,
+        "start_ns": 1797817846566412000
+      }
+    }
+  },
+  "tolerance": {
+    "floor_mult": 2.0,
+    "invalid_rel": 0.1,
+    "ks_abs": 0.02,
+    "w1_rel": 0.1
+  }
+}
