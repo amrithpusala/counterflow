@@ -9,7 +9,7 @@ from synth import random_stream
 from counterflow.book import book_at, replay
 from counterflow.generate import generate
 from counterflow.model import EventGPT, ModelConfig, conditional_masks, config_for, field_mask
-from counterflow.tokenizer import LAYOUTS, Tokenizer, Touch
+from counterflow.tokenizer import LAYOUTS, N_SPREAD, Tokenizer, Touch
 
 
 def test_phase1_size_is_2_to_5m_params() -> None:
@@ -47,6 +47,20 @@ def test_cached_step_slides_past_the_window() -> None:
         if i >= w - 1 and i % 7 == 0:
             ref = m(x[:, i - w + 1 : i + 1], field0=(i - w + 1) % 6)[:, -1]
             assert torch.allclose(got, ref, atol=1e-4), i
+
+
+def test_spread_feature_starts_as_identity() -> None:
+    """The spread embedding starts at zero, so a warm start from a checkpoint without it
+    computes the same logits."""
+    torch.manual_seed(0)
+    c = ModelConfig(ctx=60, d_model=64, n_layers=2, n_heads=2, d_ff=128)
+    base = EventGPT(c).eval()
+    m = EventGPT(ModelConfig(**(c.to_dict() | {"n_spread": 12}))).eval()
+    missing, _ = m.load_state_dict(base.state_dict(), strict=False)
+    assert missing == ["spread.weight"]
+    x = torch.randint(2, 864, (2, 30))
+    sp = torch.randint(0, 12, (2, 30))
+    assert torch.allclose(base(x), m(x, spread=sp), atol=1e-6)
 
 
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
@@ -134,3 +148,37 @@ def test_full_mask_gives_zero_invalid_book_states(layout: str) -> None:
         assert r.crossed_states == 0 and r.one_sided_skipped == 0
     unmasked = _gen(layout, "none", 1).sims[0].stats
     assert unmasked.invalid() > 0
+
+
+def test_spread_feature_at_generation_matches_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The spread bucket fed to the model for each generated event equals the bucket training
+    would compute from the replayed stream (Tokenizer.encode_spread), and the output stays
+    valid."""
+    import counterflow.generate as G
+
+    fed: dict[int, list[int]] = {}
+    orig = G._ref_spread_bucket
+
+    def record(sim, new_group):  # type: ignore[no-untyped-def]
+        v = orig(sim, new_group)
+        fed.setdefault(id(sim), []).append(v)
+        return v
+
+    monkeypatch.setattr(G, "_ref_spread_bucket", record)
+    ev = random_stream(n_msgs=300, seed=9)
+    f = replay(ev).frame
+    tok = Tokenizer.fit(f, "touch_dt")
+    torch.manual_seed(0)
+    m = EventGPT(config_for(tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2, d_ff=64,
+                            n_spread=N_SPREAD))
+    torch.nn.init.normal_(m.spread.weight)  # type: ignore[union-attr]
+    start = int(f["ts_ns"][-1])
+    g = generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
+                 horizon_ns=10**15, n_streams=2, seed=1, max_tokens=5 * 800, mask="full",
+                 prompt_spread=tok.encode_spread(f)[-m.c.ctx :])
+    for sim in g.sims:
+        assert sim.stats.invalid() == 0
+        assert replay(sim.events()).noop_count == 0  # full mask: no DEC of a 1-unit level
+        want = tok.encode_spread(replay(sim.events()).frame)[:: tok.tokens_per_event]
+        got = np.asarray(fed[id(sim)][: len(want)])
+        assert len(want) > 200 and (got == want).all()

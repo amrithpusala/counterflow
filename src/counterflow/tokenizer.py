@@ -40,6 +40,13 @@ FAR_EDGES = np.unique(np.round(np.geomspace(EXACT_MAX, FAR_MAX, FAR_BINS)).astyp
 N_FAR = len(FAR_EDGES)
 N_SIZE_BINS = 32
 N_DT_BINS = 32  # includes the dt == 0 token
+N_SPREAD = 12  # spread-feature buckets: 1 tick, 2, 3-4, 5-8, ..., > 1024 ticks
+
+
+def spread_bucket(ticks: np.ndarray) -> np.ndarray:
+    """Bucket of a reference spread in ticks: 0 for <= 1, then ceil(log2), capped."""
+    t = np.maximum(np.asarray(ticks, dtype=np.int64), 1)
+    return np.minimum(np.ceil(np.log2(t)).astype(np.int64), N_SPREAD - 1)
 RESERVOIR = 512
 
 PAD, BOS = 0, 1
@@ -419,6 +426,13 @@ class Tokenizer:
         dt = self.layout.dt0 + self.dt_bin(dts)
         ev = np.concatenate([head, size[:, None], dt[:, None]], axis=1).astype(np.int64)
         return ev[:, self.layout.order].reshape(-1)
+
+    def encode_spread(self, frame: pl.DataFrame) -> np.ndarray:
+        """Per-token model input aligned with `encode`: the spread bucket of the reference
+        book each event is measured against, repeated over the event's tokens. Known at
+        generation as soon as the event's dt is sampled (dt-first layouts only)."""
+        b = spread_bucket(frame["spread"].to_numpy() // self.tick)
+        return np.repeat(b, self.tokens_per_event)
 
     def sample(self, fld: str, b: int, rng: np.random.Generator) -> int:
         """A value inside bin `b` of field `fld` ("far", "size", "dt") from the train reservoir."""

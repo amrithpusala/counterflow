@@ -123,6 +123,7 @@ def main() -> None:
     model = EventGPT(ModelConfig(**ck["config"])).to(dev)
     model.load_state_dict(ck["state"])
     prompt = tok.encode(train)[-model.c.ctx :]
+    prompt_sp = tok.encode_spread(train)[-model.c.ctx :] if model.spread is not None else None
     gen_info: dict[str, dict] = {}
     constraint_stats: dict[str, list[dict]] = {}
     for mode in args.model_modes:
@@ -130,7 +131,8 @@ def main() -> None:
                                   "full": " + full mask"}[mode]
         t = time.time()
         g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
-                     seed=args.seed, temperature=args.temperature, mask=mode)
+                     seed=args.seed, temperature=args.temperature, mask=mode,
+                     prompt_spread=prompt_sp)
         print(f"{name}: {g.steps:,} steps x {args.streams} streams in {g.seconds:.0f}s",
               flush=True)
         rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []
