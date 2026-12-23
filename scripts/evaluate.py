@@ -40,7 +40,7 @@ HORIZON_S = 360
 
 
 def score(ref: dict[str, np.ndarray], other: dict[str, np.ndarray]) -> dict:
-    out = {m: asdict(M.distance(ref[m], other[m])) for m in M.METRICS}
+    out: dict[str, object] = {m: asdict(M.distance(ref[m], other[m])) for m in M.METRICS}
     out["acf_gap"] = M.acf_gap(M.acf_abs_returns(ref["returns"]),
                                M.acf_abs_returns(other["returns"]))
     return out
@@ -57,13 +57,20 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--horizon", type=int, default=HORIZON_S, help="seconds (smoke tests)")
+    ap.add_argument("--parts", type=json.loads, default=PARTS,
+                    help='JSON minutes: "train" (prompt; ends where "test" starts), "floor" '
+                         '(the real window compared with "test" for the noise floor), "test"')
+    ap.add_argument("--model-name", default="model", help="row name of the model")
+    ap.add_argument("--no-baselines", action="store_true",
+                    help="model rows only (when another run already supplies the floor, "
+                         "ceiling and Hawkes rows for this window)")
     ap.add_argument("--model-modes", nargs="+", choices=["none", "levels", "full"],
                     default=["none", "levels", "full"],
                     help="book mask during generation (see generate.LevelConstraint)")
     args = ap.parse_args()
     args.report.mkdir(parents=True, exist_ok=True)
 
-    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), PARTS)
+    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), args.parts)
     tok = Tokenizer.load(args.run / "tokenizer.json")
     cut, _ = split.boundaries["test"]
     end = cut + args.horizon * 10**9
@@ -76,37 +83,40 @@ def main() -> None:
     acfs: dict[str, list[np.ndarray]] = {"real": [M.acf_abs_returns(real["returns"])]}
     pooled: dict[str, list[dict[str, np.ndarray]]] = {}
 
-    lo, hi = split.boundaries["floor"]
-    floor = M.samples(split.replay, lo, hi, tok.tick)
-    rows["noise floor (real 18-24 min)"] = [score(real, floor)]
-    pooled["noise floor (real 18-24 min)"] = [floor]
+    if not args.no_baselines:
+        lo, hi = split.boundaries["floor"]
+        floor = M.samples(split.replay, lo, hi, tok.tick)
+        fl = "noise floor (real {}-{} min)".format(*args.parts["floor"]) if (
+            args.parts == PARTS) else "noise floor (previous real window)"
+        rows[fl] = [score(real, floor)]
+        pooled[fl] = [floor]
 
-    test_tokens = tok.encode(split.frame("test"), prev_ts=start_ts)
-    sim = decode_tokens(tok, test_tokens, book, start_ts, end - start_ts, seed=args.seed,
-                        mask="full")  # far-bin prices resolved against the book
-    s = M.samples(replay(sim.events()), cut, end, tok.tick)
-    rows["tokenizer ceiling (real tokens)"] = [score(real, s)]
-    sims_stats["tokenizer ceiling (real tokens)"] = [asdict(sim.stats)
-                                                     | {"invalid": sim.stats.invalid()}]
-    pooled["tokenizer ceiling (real tokens)"] = [s]
-
-    with open(args.run / "hawkes.pkl", "rb") as fh:
-        hk_d = pickle.load(fh)
-    hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin,
-                        tok.layout)
-    rng = np.random.default_rng(args.seed)
-    name = "hawkes"
-    rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []
-    for i in range(args.streams):
-        toks = hk.generate(args.horizon + 5, rng)
-        sim = decode_tokens(tok, toks, book, start_ts, end - start_ts, seed=args.seed + i)
+        test_tokens = tok.encode(split.frame("test"), prev_ts=start_ts)
+        sim = decode_tokens(tok, test_tokens, book, start_ts, end - start_ts, seed=args.seed,
+                            mask="full")  # far-bin prices resolved against the book
         s = M.samples(replay(sim.events()), cut, end, tok.tick)
-        rows[name].append(score(real, s))
-        sims_stats[name].append(asdict(sim.stats) | {"invalid": sim.stats.invalid()}
-                                | placement(replay(sim.events()).frame, tok.tick))
-        pooled[name].append(s)
-        acfs[name].append(M.acf_abs_returns(s["returns"]))
-    print("hawkes done", flush=True)
+        rows["tokenizer ceiling (real tokens)"] = [score(real, s)]
+        sims_stats["tokenizer ceiling (real tokens)"] = [asdict(sim.stats)
+                                                         | {"invalid": sim.stats.invalid()}]
+        pooled["tokenizer ceiling (real tokens)"] = [s]
+
+        with open(args.run / "hawkes.pkl", "rb") as fh:
+            hk_d = pickle.load(fh)
+        hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin,
+                            tok.layout)
+        rng = np.random.default_rng(args.seed)
+        name = "hawkes"
+        rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []
+        for i in range(args.streams):
+            toks = hk.generate(args.horizon + 5, rng)
+            sim = decode_tokens(tok, toks, book, start_ts, end - start_ts, seed=args.seed + i)
+            s = M.samples(replay(sim.events()), cut, end, tok.tick)
+            rows[name].append(score(real, s))
+            sims_stats[name].append(asdict(sim.stats) | {"invalid": sim.stats.invalid()}
+                                    | placement(replay(sim.events()).frame, tok.tick))
+            pooled[name].append(s)
+            acfs[name].append(M.acf_abs_returns(s["returns"]))
+        print("hawkes done", flush=True)
 
     ck = torch.load(args.run / "model.pt", map_location="cpu")
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -116,8 +126,8 @@ def main() -> None:
     gen_info: dict[str, dict] = {}
     constraint_stats: dict[str, list[dict]] = {}
     for mode in args.model_modes:
-        name = {"none": "model", "levels": "model + level mask",
-                "full": "model + full mask"}[mode]
+        name = args.model_name + {"none": "", "levels": " + level mask",
+                                  "full": " + full mask"}[mode]
         t = time.time()
         g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
                      seed=args.seed, temperature=args.temperature, mask=mode)
@@ -139,7 +149,9 @@ def main() -> None:
                           "wall_seconds": time.time() - t, "checkpoint_step": ck["step"],
                           "checkpoint_val_loss": ck["val_loss"],
                           "temperature": args.temperature}
-    sims_stats["real held-out"] = [placement(split.frame("test"), tok.tick)]
+    if not args.no_baselines:
+        tf = split.frame("test")
+        sims_stats["real held-out"] = [placement(tf.filter(tf["ts_ns"] < end), tok.tick)]
 
     result = {"real_summary": M.summary(real), "rows": rows, "sim_stats": sims_stats,
               "generation": gen_info, "constraint": constraint_stats,

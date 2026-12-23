@@ -82,7 +82,7 @@ def event_masks(tok: Tokenizer, frame: pl.DataFrame, tokens: np.ndarray, book: B
     cols = frame.select("ts_ns", "side", "price", "size", "mid2", "spread").to_numpy()
     for i, (toks, (ts, side, price, size, mid2, spread)) in enumerate(zip(rows, cols,
                                                                          strict=True)):
-        new_msg = int(toks[-1]) != lay.dt0
+        new_msg = int(toks[lay.dt_pos]) != lay.dt0
         ref_now = (int(mid2 - spread) // 2, int(mid2 + spread) // 2)
         if new_msg and (live.best_bid(), live.best_ask()) != ref_now and events is not None:
             live = sim.book = _book_before(events, int(ts))  # resubscribed: rebuild
@@ -127,7 +127,7 @@ def allowed_matrix(em: EventMasks, event: torch.Tensor, fld: torch.Tensor, lay: 
     and field of each target. Unconstrained positions allow everything (the plain loss); a
     constrained level or dt position allows exactly what generation would."""
     p1, p2 = lay.level_pos
-    dt_pos = lay.tokens_per_event - 1
+    dt_pos = lay.dt_pos
     n = len(event)
     allowed = torch.ones(n, vocab, dtype=torch.bool)
     row = torch.from_numpy(em.row)[event]

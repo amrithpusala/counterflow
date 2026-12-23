@@ -108,11 +108,13 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--layout", choices=sorted(LAYOUTS), default="touch")
+    ap.add_argument("--layout", choices=sorted(LAYOUTS), default="touch_dt")
     ap.add_argument("--d-model", type=int, default=256)
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--ctx-events", type=int, default=170)
+    ap.add_argument("--parts", type=json.loads, default=PARTS,
+                    help='JSON minutes, e.g. {"train":[0,360],"fit":[0,360],"val":[360,390]}')
     ap.add_argument("--mask-loss", choices=["none", "levels"], default="levels",
                     help="levels: INC/DEC/DEL level targets (and the dt they imply) are "
                          "scored only over levels that exist in the real book")
@@ -121,7 +123,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     t = time.time()
-    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), PARTS)
+    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), args.parts)
     train = split.frame("train")
     tok = Tokenizer.fit(train, args.layout, seed=args.seed)
     lay = tok.layout
@@ -139,7 +141,7 @@ def main() -> None:
     fit_tok = torch.from_numpy(tok.encode(split.frame("fit")))
     vf = split.frame("val")
     val_tok = torch.from_numpy(tok.encode(vf, prev_ts=int(split.frame("fit")["ts_ns"][-1])))
-    counts = {k: split.frame(k).height for k in PARTS}
+    counts = {k: split.frame(k).height for k in args.parts}
     fit_em = val_em = None
     if args.mask_loss != "none":
         t = time.time()

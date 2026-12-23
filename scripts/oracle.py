@@ -64,9 +64,9 @@ def main() -> int:
         print(f"  spread ticks p50/p90/p99 real={np.quantile(rsp, q) / tok.tick} "
               f"decoded={np.quantile(gsp, q) / tok.tick}")
         print(f"  repairs {sim.stats}")
-        if name == "touch":
+        if name.startswith("touch"):
             lay = tok.layout
-            lvl = toks.reshape(-1, tpe)[:, 1]
+            lvl = toks.reshape(-1, tpe)[:, lay.level_pos[0]]
             print(f"  single-token level (offset in [{lay.EXACT_LO}, {lay.EXACT_HI}]): "  # type: ignore[attr-defined]
                   f"{np.mean(lvl < lay.coarse0):.2%} of events")  # type: ignore[attr-defined]
         t = time.time()

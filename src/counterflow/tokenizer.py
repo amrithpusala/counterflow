@@ -90,9 +90,30 @@ class Layout:
     size0: int
     dt0: int
 
+    # external position j holds internal token perm[j]; internally an event is always
+    # [*head, size, dt]. Identity unless a layout reorders its tokens.
+    perm: tuple[int, ...] | None = None
+
     @property
     def tokens_per_event(self) -> int:
         return len(self.fields)
+
+    @property
+    def order(self) -> np.ndarray:
+        return np.asarray(self.perm if self.perm else range(self.tokens_per_event))
+
+    @functools.cached_property
+    def inverse(self) -> np.ndarray:
+        """internal position -> external position."""
+        return np.argsort(self.order)
+
+    @property
+    def dt_pos(self) -> int:
+        return int(self.inverse[self.tokens_per_event - 1])
+
+    @property
+    def size_pos(self) -> int:
+        return int(self.inverse[self.tokens_per_event - 2])
 
     def ranges(self) -> list[tuple[int, int]]:
         """Token range [lo, hi) allowed at each position, unconditionally."""
@@ -321,7 +342,33 @@ class Touch(Layout):
         return etype, side, price_from_touch_offset(d, side, bb, ba, tick)
 
 
-LAYOUTS: dict[str, Layout] = {"mid_block": MidBlock(), "touch": Touch()}
+class TouchDt(Touch):
+    """Phase 2 final: [dt] [kind] [level] [level_fine] [size], the touch tokens with dt
+    first. Whether an event starts a new message decides which reference book its level is
+    measured against, so with dt first the level's reference is known when it is sampled
+    and the book mask needs no union over references (see generate.LevelConstraint)."""
+
+    name = "touch_dt"
+    perm = (4, 0, 1, 2, 3)
+    fields = ("dt", "kind", "level", "level_fine", "size")
+    level_pos = (2, 3)
+
+    def ranges(self) -> list[tuple[int, int]]:
+        r = super().ranges()
+        return [r[i] for i in self.order]
+
+    def conditional(self) -> dict[int, tuple[Callable[[int], int], list[tuple[int, int]]]]:
+        return {int(self.inverse[k]): v for k, v in super().conditional().items()}
+
+    def prefix_kind(self, prefix: tuple[int, ...]) -> tuple[int, int]:
+        k = prefix[1] - self.kind0
+        return k // 2, k % 2
+
+    def kind_tokens(self, etype: int, side: int) -> list[tuple[int, int]]:
+        return [(1, self.kind0 + 2 * etype + side)]
+
+
+LAYOUTS: dict[str, Layout] = {"mid_block": MidBlock(), "touch": Touch(), "touch_dt": TouchDt()}
 
 
 class Tokenizer:
@@ -370,8 +417,8 @@ class Tokenizer:
         head = self.layout.encode_head(frame, self.tick)
         size = self.layout.size0 + self.size_bin(np.abs(frame["delta"].to_numpy()))
         dt = self.layout.dt0 + self.dt_bin(dts)
-        return np.concatenate([head, size[:, None], dt[:, None]], axis=1).astype(
-            np.int64).reshape(-1)
+        ev = np.concatenate([head, size[:, None], dt[:, None]], axis=1).astype(np.int64)
+        return ev[:, self.layout.order].reshape(-1)
 
     def sample(self, fld: str, b: int, rng: np.random.Generator) -> int:
         """A value inside bin `b` of field `fld` ("far", "size", "dt") from the train reservoir."""
@@ -566,8 +613,9 @@ class Simulator:
 
     def step(self, tokens: np.ndarray | list[int]) -> None:
         """Apply one event given its tokens."""
-        toks = tuple(int(x) for x in tokens)
         lay = self.tok.layout
+        ext = tuple(int(x) for x in tokens)
+        toks = tuple(ext[j] for j in lay.inverse)  # internal order: [*head, size, dt]
         dbin = toks[-1] - lay.dt0
         if dbin > 0:
             self.close_group()
@@ -578,7 +626,7 @@ class Simulator:
             self.stats.one_sided += 1
             return
         self.stats.events += 1
-        self._pending = (*lay.prefix_kind(toks[: lay.level_pos[0]]), bb, ba)
+        self._pending = (*lay.prefix_kind(ext[: lay.level_pos[0]]), bb, ba)
         etype, side, price = lay.decode_head(toks[:-2], bb, ba, self.tok.tick, self._sample_far)
         self._pending = None
         qty = max(self.tok.sample("size", toks[-2] - lay.size0, self.rng), 1)
