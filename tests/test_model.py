@@ -77,3 +77,29 @@ def test_generation_does_not_mutate_input_book() -> None:
     m = EventGPT(config_for(tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2, d_ff=64))
     generate(m, tok, tok.encode(f)[-60:], b, int(f["ts_ns"][-1]), 10**8, 1, 0, max_tokens=600)
     assert (dict(b.sides[0]), dict(b.sides[1])) == before
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_constrained_generation_never_misses_a_level(layout: str) -> None:
+    """With the book mask, even an untrained model can only name existing levels: no INC/DEC/
+    DEL is snapped. (ADD stays unconstrained, so a random model can still cross and empty a
+    side of this small synthetic book; that is counted as one_sided, not tested here.)"""
+    ev = random_stream(n_msgs=300, seed=9)
+    f = replay(ev).frame
+    tok = Tokenizer.fit(f, layout)
+    torch.manual_seed(0)
+    m = EventGPT(config_for(tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2, d_ff=64))
+    start = int(f["ts_ns"][-1])
+    g = generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
+                 horizon_ns=10**15, n_streams=2, seed=1, max_tokens=6 * 1500,
+                 constrain=True)
+    assert g.constraint is not None
+    for sim, cs in zip(g.sims, g.constraint, strict=True):
+        assert sim.stats.events > 0
+        assert sim.stats.snapped == 0 and sim.stats.unmatched == 0
+        assert cs.constrained_events > 0
+        assert replay(sim.events()).crossed_states == 0  # repaired at every message end
+    # unconstrained, the same untrained model misses levels constantly
+    g2 = generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
+                  horizon_ns=10**15, n_streams=1, seed=1, max_tokens=6 * 1500)
+    assert g2.sims[0].stats.snapped > 0

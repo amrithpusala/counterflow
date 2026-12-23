@@ -44,7 +44,7 @@ RESERVOIR = 512
 PAD, BOS = 0, 1
 N_SPECIAL = 2
 
-SampleFar = Callable[[int], int]  # far bin index -> magnitude in ticks
+SampleFar = Callable[[int, int], int]  # (far bin index, sign) -> magnitude in ticks
 
 
 def tick_offset(price: np.ndarray, mid2: np.ndarray, tick: int) -> np.ndarray:
@@ -102,8 +102,23 @@ class Layout:
         position -> (class of the previous token, allowed range per class)."""
         return {}
 
+    level_pos: tuple[int, int]  # positions of the two level tokens
+
     def far_magnitudes(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
         """|offset| of every event whose level falls in a far bin (for the reservoirs)."""
+        raise NotImplementedError
+
+    def prefix_kind(self, prefix: tuple[int, ...]) -> tuple[int, int]:
+        """(event type, side) from the tokens before the level tokens."""
+        raise NotImplementedError
+
+    def price_offsets(self, price: np.ndarray, side: int, bb: int, ba: int,
+                      tick: int) -> np.ndarray:
+        """Signed level offsets of prices on `side` against reference best bid/ask."""
+        raise NotImplementedError
+
+    def level_pair(self, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Offsets -> the two level tokens of each."""
         raise NotImplementedError
 
     def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
@@ -144,13 +159,26 @@ class MidBlock(Layout):
         m = np.abs(tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), tick))
         return m[m >= EXACT_MAX]
 
-    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
-        m = tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), tick)
-        mag = np.abs(m)
+    level_pos = (2, 3)
+
+    def prefix_kind(self, prefix: tuple[int, ...]) -> tuple[int, int]:
+        return prefix[0] - self.type0, prefix[1] - self.side0
+
+    def price_offsets(self, price: np.ndarray, side: int, bb: int, ba: int,
+                      tick: int) -> np.ndarray:
+        return tick_offset(price, np.full_like(price, bb + ba), tick)
+
+    def level_pair(self, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mag = np.abs(offsets)
         exact = mag < EXACT_MAX
-        hi = self.hi0 + (m < 0) * self.per_sign + np.where(exact, mag // LO,
-                                                           N_COARSE + _far_bin(mag))
+        hi = self.hi0 + (offsets < 0) * self.per_sign + np.where(exact, mag // LO,
+                                                                 N_COARSE + _far_bin(mag))
         lo = self.lo0 + np.where(exact, mag % LO, 0)
+        return hi, lo
+
+    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        hi, lo = self.level_pair(
+            tick_offset(frame["price"].to_numpy(), frame["mid2"].to_numpy(), tick))
         return np.stack([self.type0 + frame["type"].to_numpy(),
                          self.side0 + frame["side"].to_numpy(), hi, lo], axis=1)
 
@@ -160,7 +188,8 @@ class MidBlock(Layout):
         idx = t_hi - self.hi0
         sign = -1 if idx >= self.per_sign else 1
         idx %= self.per_sign
-        mag = idx * LO + (t_lo - self.lo0) if idx < N_COARSE else sample_far(idx - N_COARSE)
+        mag = idx * LO + (t_lo - self.lo0) if idx < N_COARSE else sample_far(idx - N_COARSE,
+                                                                              sign)
         return (t_type - self.type0, t_side - self.side0,
                 price_from_tick_offset(sign * mag, bb + ba, tick))
 
@@ -200,8 +229,18 @@ class Touch(Layout):
         d = np.abs(self.offsets(frame, tick))
         return d[d >= EXACT_MAX]
 
-    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
-        d = self.offsets(frame, tick)
+    level_pos = (1, 2)
+
+    def prefix_kind(self, prefix: tuple[int, ...]) -> tuple[int, int]:
+        k = prefix[0] - self.kind0
+        return k // 2, k % 2
+
+    def price_offsets(self, price: np.ndarray, side: int, bb: int, ba: int,
+                      tick: int) -> np.ndarray:
+        return (bb - price) // tick if side == BID else (price - ba) // tick
+
+    def level_pair(self, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d = offsets
         mag = np.abs(d)
         neg = (d < 0).astype(np.int64)
         exact = (d >= self.EXACT_LO) & (d <= self.EXACT_HI)
@@ -210,6 +249,10 @@ class Touch(Layout):
                          np.where(near, self.coarse0 + neg * N_COARSE + mag // LO,
                                   self.far0 + neg * N_FAR + _far_bin(mag)))
         fine = np.where(~exact & near, self.fine0 + mag % LO, self.null_fine)
+        return level, fine
+
+    def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
+        level, fine = self.level_pair(self.offsets(frame, tick))
         kind = self.kind0 + 2 * frame["type"].to_numpy() + frame["side"].to_numpy()
         return np.stack([kind, level, fine], axis=1)
 
@@ -228,7 +271,7 @@ class Touch(Layout):
         else:
             idx = t_level - self.far0
             sign = -1 if idx >= N_FAR else 1
-            d = sign * sample_far(idx % N_FAR)
+            d = sign * sample_far(idx % N_FAR, sign)
         return etype, side, price_from_touch_offset(d, side, bb, ba, tick)
 
 
@@ -350,6 +393,8 @@ class SimStats:
     dec_clipped: int = 0  # DEC whose size was >= the level's size (halved instead)
     uncrossed: int = 0  # opposite levels removed at group end because the book crossed
     one_sided: int = 0  # events skipped because a side of the reference book was empty
+    crossed_groups: int = 0  # messages that ended with the book crossed (before repair)
+    far_resolved: int = 0  # constrained mode: far-bin INC/DEC/DEL mapped to an existing level
 
 
 class Simulator:
@@ -361,8 +406,12 @@ class Simulator:
     `stats` and reported, never hidden.
     """
 
-    def __init__(self, tok: Tokenizer, book: Book, start_ts: int, seed: int = 0) -> None:
+    def __init__(self, tok: Tokenizer, book: Book, start_ts: int, seed: int = 0,
+                 constrained: bool = False) -> None:
+        """constrained: the tokens come from book-constrained sampling, so an INC/DEC/DEL in a
+        far bin names an existing level in that bin; pick one instead of sampling a price."""
         self.tok = tok
+        self.constrained = constrained
         self.book = book
         self.ts = start_ts
         self.rng = np.random.default_rng(seed)
@@ -372,7 +421,22 @@ class Simulator:
         self.rows: dict[str, list[int]] = {k: [] for k in
                                            ("side", "flags", "price", "size", "exchange_ts_ns")}
         self.snapshot = self._snapshot_rows()
-        self._sample_far: SampleFar = lambda b: self.tok.sample("far", b, self.rng)
+        self._pending: tuple[int, int, int, int] | None = None  # (etype, side, bb, ba)
+        self._sample_far: SampleFar = self._far
+
+    def _far(self, b: int, sign: int) -> int:
+        """Far-bin magnitude: an existing level's for constrained INC/DEC/DEL, else sampled."""
+        p = self._pending
+        if self.constrained and p is not None and p[0] != EventType.ADD:
+            _, side, bb, ba = p
+            prices = np.fromiter(self.book.sides[side].keys(), dtype=np.int64)
+            off = self.tok.layout.price_offsets(prices, side, bb, ba, self.tok.tick)
+            mag = np.abs(off)
+            ok = (np.sign(off) == sign) & (mag >= EXACT_MAX) & (_far_bin(mag) == b)
+            if ok.any():
+                self.stats.far_resolved += 1
+                return int(self.rng.choice(mag[ok]))
+        return self.tok.sample("far", b, self.rng)
 
     def _snapshot_rows(self) -> pl.DataFrame:
         rows: dict[str, list[int]] = {k: [] for k in self.rows}
@@ -394,11 +458,28 @@ class Simulator:
         last takes out the opposite levels it went through (written as explicit DELs)."""
         bb, ba = self.book.best_bid(), self.book.best_ask()
         if bb is not None and ba is not None and bb >= ba:
+            self.stats.crossed_groups += 1
             side = self.last_cross_side if self.last_cross_side is not None else BID
             for p in self.book.uncross(side, bb if side == BID else ba):
                 self.stats.uncrossed += 1
                 self._emit(1 - side, p, 0)
         self.last_cross_side = None
+
+    def ref_if_new_group(self) -> tuple[int | None, int | None, int, int, int]:
+        """The reference best bid/ask an event would get if it started a new message (after the
+        end-of-message uncross repair), without changing the book. Also returns the side and
+        inclusive price range [lo, hi] that the repair would remove (empty when lo > hi)."""
+        bb, ba = self.book.best_bid(), self.book.best_ask()
+        if bb is None or ba is None or bb < ba:
+            return bb, ba, ASK, 1, 0
+        side = self.last_cross_side if self.last_cross_side is not None else BID
+        if side == BID:  # bids take out asks <= bb
+            asks = self.book.sides[ASK]
+            i = asks.bisect_right(bb)
+            return bb, (int(asks.keys()[i]) if i < len(asks) else None), ASK, -(2**62), bb
+        bids = self.book.sides[BID]  # asks take out bids >= ba
+        i = bids.bisect_left(ba)
+        return (int(bids.keys()[i - 1]) if i > 0 else None), ba, BID, ba, 2**62
 
     def step(self, tokens: np.ndarray | list[int]) -> None:
         """Apply one event given its tokens."""
@@ -414,7 +495,9 @@ class Simulator:
             self.stats.one_sided += 1
             return
         self.stats.events += 1
+        self._pending = (*lay.prefix_kind(toks[: lay.level_pos[0]]), bb, ba)
         etype, side, price = lay.decode_head(toks[:-2], bb, ba, self.tok.tick, self._sample_far)
+        self._pending = None
         qty = max(self.tok.sample("size", toks[-2] - lay.size0, self.rng), 1)
         prev = self.book.size_at(side, price)
         if etype == EventType.ADD:
