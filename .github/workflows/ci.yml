@@ -14,7 +14,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install (CPU torch on Linux, see pyproject.toml)
-        run: uv sync --locked
+        run: uv sync --locked --extra deploy  # modal client: the deploy import test
       - name: Lint
         run: uv run ruff check .
       - name: Types
