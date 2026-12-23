@@ -4,14 +4,16 @@ uv run python scripts/oracle.py --data ~/counterflow-data/run-2026-12-21
 
 For each layout: fit on [0, 24) min, encode [24, 30), decode through the Simulator starting
 from the real book at minute 24, and compare the best bid and ask at every message end with
-the real stream. Lossless prices should match on 100% of messages. Exit 1 if any layout
-doesn't.
+the real stream. Lossless prices should match on 100% of messages. Then check the book mask
+is sound: no real event (in canonical order) falls outside the full generation mask.
+Exit 1 if any layout fails either check.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +22,7 @@ import polars as pl
 from counterflow.book import replay
 from counterflow.data import load_events, split_by_minutes
 from counterflow.generate import decode_tokens
+from counterflow.masks import event_masks
 from counterflow.tokenizer import LAYOUTS, Tokenizer
 
 PARTS = {"train": (0, 24), "test": (24, 30)}
@@ -45,7 +48,7 @@ def main() -> int:
     for name in args.layouts:
         tok = Tokenizer.fit(train, name)
         toks = tok.encode(test, prev_ts=start_ts)
-        sim = decode_tokens(tok, toks, book, start_ts, 10**15, seed=0)
+        sim = decode_tokens(tok, toks, book, start_ts, 10**15, seed=0, mask="full")
         got = replay(sim.events()).states[1:]  # first state is the starting snapshot
         n = min(got.height, real.height)
         same = (got["best_bid"][:n] == real["best_bid"][:n]) & (
@@ -66,7 +69,13 @@ def main() -> int:
             lvl = toks.reshape(-1, tpe)[:, 1]
             print(f"  single-token level (offset in [{lay.EXACT_LO}, {lay.EXACT_HI}]): "  # type: ignore[attr-defined]
                   f"{np.mean(lvl < lay.coarse0):.2%} of events")  # type: ignore[attr-defined]
-        if got.height != real.height or frac < 1.0:
+        t = time.time()
+        em = event_masks(tok, test, toks, book, "full", events=split.events)
+        print(f"  full mask on real events: {int((em.row >= 0).sum()):,} constrained, "
+              f"violations {em.violations}, resyncs {em.resyncs} ({time.time() - t:.0f}s)")
+        print(f"  invalid events/states decoding real tokens: {sim.stats.invalid()}")
+        if (got.height != real.height or frac < 1.0 or sum(em.violations.values())
+                or sim.stats.invalid()):
             failed = True
     return 1 if failed else 0
 

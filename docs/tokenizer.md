@@ -44,6 +44,53 @@ The grammar is conditional at one position: `level_fine` must be `NULL` after an
 `level`, and one of the 256 fine tokens after a coarse `level` (`Layout.conditional`, applied
 during generation).
 
+## Canonical event order and the book mask (Phase 2)
+
+**Order inside a message.** `replay` reorders the events of each message (one exchange
+timestamp) as DEL, DEC, INC, ADD, keeping feed order within each type. This is lossless:
+no Coinbase message touches the same price twice (0 of 582,449 events on the 2026-12-21
+run), so the book at every message end is unchanged. In feed order, 4,809 real ADDs (1.85%)
+crossed the live book: the feed lists the new best bid before the DEL of the ask it
+replaces. In canonical order there are none. A message that does touch a price twice is
+left in feed order and counted (`Replay.canonical_violations`).
+
+**Mask (`generate.LevelConstraint`, `mask="levels"` or `"full"`).** Each generated stream
+keeps its live book.
+
+- `levels`: an INC/DEC/DEL may only name a level that exists on its side.
+- `full` adds two rules:
+  - An ADD must name a free price strictly inside the opposite best: a bid below the best
+    ask, an ask above the best bid.
+  - A DEL may not remove a side's last level.
+
+The level is measured against a reference that depends on the dt token, which comes *after*
+the level tokens:
+
+- dt = 0 keeps the current message's reference.
+- dt > 0 makes the book as it is now the reference.
+
+The first level token may be valid under either reference. The second must complete a valid
+level under a reference still possible. dt is then limited to the references the level is
+valid under.
+
+A far-bin token covers a range of prices. The decoder picks an existing level in that range
+for INC/DEC/DEL, and a free price that doesn't cross for ADD.
+
+**Soundness.** No real event in canonical order falls outside either mask (`masks.py`,
+checked by `scripts/oracle.py` and by `scripts/train.py` before training). So the mask never
+forbids what real streams do, and the masked training loss
+(`train.py --mask-loss levels`) is always finite.
+
+**What counts as invalid** (`SimStats.invalid()`, target 0 under `full`):
+
+- unmatched, snapped and colliding operations
+- crossing ADDs
+- one-sided books
+- message ends with a crossed book
+
+`dec_clipped` (a DEC at least as large as its level, halved instead) is a size repair. It is
+counted separately.
+
 # `mid_block` layout (Phase 1)
 
 Source: `src/counterflow/tokenizer.py`. Every TickVault `BookEvent` that changes the book becomes
