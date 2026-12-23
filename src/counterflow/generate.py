@@ -12,7 +12,7 @@ import torch
 
 from counterflow.book import ASK, BID, Book, EventType
 from counterflow.model import EventGPT, conditional_masks, field_mask
-from counterflow.tokenizer import MASKS, Simulator, Tokenizer
+from counterflow.tokenizer import MASKS, N_SPREAD, Simulator, Tokenizer, spread_bucket
 
 NEG_INF = float("-inf")
 
@@ -188,17 +188,25 @@ class GenResult:
 def generate(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: Book, start_ts: int,
              horizon_ns: int, n_streams: int, seed: int, temperature: float = 1.0,
              max_tokens: int = 2_000_000, log_every_s: float = 60.0,
-             mask: str = "none") -> GenResult:
+             mask: str = "none", prompt_spread: np.ndarray | None = None) -> GenResult:
     """Run n_streams independent continuations of `prompt` (event-aligned tokens) until each
     stream's simulated time passes start_ts + horizon_ns (or max_tokens).
 
     mask: "none", "levels" (INC/DEC/DEL only name existing levels) or "full" (plus ADDs only
     at free, non-crossing prices, and no DEL of a side's last level); see LevelConstraint.
-    With a mask each stream's book is updated after every event."""
+    With a mask each stream's book is updated after every event.
+
+    prompt_spread: per-token spread buckets of the prompt (Tokenizer.encode_spread), needed
+    when the model has the spread feature; generated tokens get theirs from each stream's
+    book (masked generation only)."""
     assert mask in MASKS
+    if model.spread is not None:
+        assert mask != "none" and prompt_spread is not None and tok.layout.dt_pos == 0, (
+            "the spread feature needs a dt-first layout, a book mask and prompt_spread")
     if mask != "none":
         return _generate_constrained(model, tok, prompt, book, start_ts, horizon_ns, n_streams,
-                                     seed, temperature, max_tokens, log_every_s, mask)
+                                     seed, temperature, max_tokens, log_every_s, mask,
+                                     prompt_spread)
     tpe = tok.tokens_per_event
     assert len(prompt) % tpe == 0 and model.c.tokens_per_event == tpe
     assert model.c.vocab_size == tok.layout.vocab_size
@@ -251,7 +259,7 @@ def generate(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: Book, st
 def _generate_constrained(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: Book,
                           start_ts: int, horizon_ns: int, n_streams: int, seed: int,
                           temperature: float, max_tokens: int, log_every_s: float,
-                          mask_mode: str) -> GenResult:
+                          mask_mode: str, prompt_spread: np.ndarray | None = None) -> GenResult:
     lay = tok.layout
     tpe = tok.tokens_per_event
     assert len(prompt) % tpe == 0 and model.c.tokens_per_event == tpe
@@ -265,10 +273,15 @@ def _generate_constrained(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, b
             for i in range(n_streams)]
     cons = [LevelConstraint(s, mask_mode) for s in sims]
     caches: list[dict[str, Any]] = [{} for _ in model.blocks]
+    use_sp = model.spread is not None
+    sp_prompt = (torch.from_numpy(prompt_spread[-model.c.ctx :]).to(dev) if use_sp
+                 and prompt_spread is not None else None)
     logits = None
     for i, t in enumerate(torch.from_numpy(prompt[-model.c.ctx :]).to(dev)):
-        logits = model.step(t.expand(n_streams), i % tpe, caches)
+        sp = sp_prompt[i].expand(n_streams) if sp_prompt is not None else None
+        logits = model.step(t.expand(n_streams), i % tpe, caches, sp)
     assert logits is not None
+    sp_cur = torch.zeros(n_streams, dtype=torch.long, device=dev)  # bucket of the current event
     p1, p2 = lay.level_pos
     dt_pos = lay.dt_pos
     vocab = lay.vocab_size
@@ -314,9 +327,12 @@ def _generate_constrained(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, b
         probs = torch.softmax(logits / temperature + m, dim=-1)
         nxt = torch.multinomial(probs, 1, generator=g)[:, 0]
         prev = nxt
-        logits = model.step(nxt, field, caches)
-        steps += 1
         toks = nxt.cpu().tolist()
+        if use_sp and field == dt_pos:  # dt sampled: the event's reference book is known
+            sp_cur = torch.tensor([_ref_spread_bucket(sims[b], toks[b] != lay.dt0)
+                                   for b in range(n_streams)], device=dev)
+        logits = model.step(nxt, field, caches, sp_cur if use_sp else None)
+        steps += 1
         for b in range(n_streams):
             cur[b].append(toks[b])
             if field == p2 and not done[b]:
@@ -338,6 +354,15 @@ def _generate_constrained(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, b
                       f"slowest stream at {prog:.0%} (mask {mask_mode})", flush=True)
     return GenResult(sims, [np.asarray(o, dtype=np.int64) for o in out], time.time() - t0,
                      steps, [c.stats for c in cons])
+
+
+def _ref_spread_bucket(sim: Simulator, new_group: bool) -> int:
+    """Spread-feature bucket of the reference book of the event being sampled: the current
+    reference if it continues the message, else the book a new message would start from."""
+    bb, ba = sim.ref_if_new_group()[:2] if new_group else sim.ref
+    if bb is None or ba is None:
+        return N_SPREAD - 1
+    return int(spread_bucket(np.asarray((ba - bb) // sim.tok.tick)))
 
 
 def _flush(buf: list[torch.Tensor], sims: list[Simulator], out: list[list[np.ndarray]],

@@ -24,7 +24,7 @@ from counterflow.data import load_events, split_by_minutes
 from counterflow.hawkes import HawkesBaseline
 from counterflow.masks import EventMasks, allowed_matrix, event_masks
 from counterflow.model import EventGPT, config_for
-from counterflow.tokenizer import LAYOUTS, Layout, Tokenizer
+from counterflow.tokenizer import LAYOUTS, N_SPREAD, Layout, Tokenizer
 
 PARTS = {"train": (0, 24), "fit": (0, 22), "val": (22, 24), "test": (24, 30)}
 
@@ -34,6 +34,13 @@ def batches(tokens: torch.Tensor, ctx: int, bsz: int, tpe: int,
     n_events = (len(tokens) - ctx - 1) // tpe
     starts = torch.randint(0, n_events, (bsz,), generator=gen) * tpe
     return torch.stack([tokens[s : s + ctx + 1] for s in starts.tolist()]), starts
+
+
+def windows(x: torch.Tensor | None, starts: torch.Tensor, ctx: int) -> torch.Tensor | None:
+    """Per-token inputs (the spread feature) aligned with the input tokens of a batch."""
+    if x is None:
+        return None
+    return torch.stack([x[s : s + ctx] for s in starts.tolist()])
 
 
 def loss_fn(logits: torch.Tensor, tgt: torch.Tensor, starts: torch.Tensor,
@@ -54,7 +61,7 @@ def loss_fn(logits: torch.Tensor, tgt: torch.Tensor, starts: torch.Tensor,
 @torch.no_grad()
 def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
              dev: torch.device, em: EventMasks | None = None,
-             lay: Layout | None = None) -> dict:
+             lay: Layout | None = None, spread: torch.Tensor | None = None) -> dict:
     """Mean loss (nats/token) over non-overlapping windows, overall and per field, plus bits
     per event (the sum of per-field losses / ln 2), which is comparable across layouts."""
     ctx = model.c.ctx
@@ -68,7 +75,8 @@ def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
     hit = torch.zeros(tpe)
     for i in range(0, n, 32):
         b = win[i : i + 32].to(dev)
-        logits = model(b[:, :-1])
+        sp = windows(spread, torch.arange(i, min(i + 32, n)) * ctx, ctx)
+        logits = model(b[:, :-1], spread=None if sp is None else sp.to(dev))
         tgt = b[:, 1:]
         plain = F.cross_entropy(logits.flatten(0, 1), tgt.flatten(), reduction="none")
         if em is not None and lay is not None:
@@ -118,6 +126,11 @@ def main() -> None:
     ap.add_argument("--mask-loss", choices=["none", "levels"], default="levels",
                     help="levels: INC/DEC/DEL level targets (and the dt they imply) are "
                          "scored only over levels that exist in the real book")
+    ap.add_argument("--spread-feature", action="store_true",
+                    help="give the model the reference spread bucket of every event")
+    ap.add_argument("--init", type=Path, default=None,
+                    help="warm start from this run's model.pt (new embeddings start at 0) "
+                         "and reuse its tokenizer, Hawkes fit and masks")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -125,29 +138,47 @@ def main() -> None:
     t = time.time()
     split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), args.parts)
     train = split.frame("train")
-    tok = Tokenizer.fit(train, args.layout, seed=args.seed)
+    tok = (Tokenizer.load(args.init / "tokenizer.json") if args.init
+           else Tokenizer.fit(train, args.layout, seed=args.seed))
     lay = tok.layout
     tok.save(args.out / "tokenizer.json")
     print(f"replay + tokenizer: {time.time() - t:.1f}s, tick={tok.tick}, layout={lay.name}, "
           f"vocab={lay.vocab_size}")
 
-    hk = HawkesBaseline.fit_tokens(tok.encode(train), train["ts_ns"].to_numpy(), tok.dt_bin,
-                                   lay)
+    if args.init:  # same data and tokenizer: the Hawkes fit is unchanged
+        with open(args.init / "hawkes.pkl", "rb") as fr:
+            hk_d = pickle.load(fr)
+        hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin, lay)
+    else:
+        hk = HawkesBaseline.fit_tokens(tok.encode(train), train["ts_ns"].to_numpy(),
+                                       tok.dt_bin, lay)
+        hk_d = {"params": hk.params, "group_sizes": hk.group_sizes, "marks": hk.marks,
+                "layout": lay.name}
     with open(args.out / "hawkes.pkl", "wb") as fh:
-        pickle.dump({"params": hk.params, "group_sizes": hk.group_sizes, "marks": hk.marks,
-                     "layout": lay.name}, fh)
+        pickle.dump(hk_d, fh)
     print(f"hawkes: {hk.params} branching={hk.params.branching:.3g}")
 
     fit_tok = torch.from_numpy(tok.encode(split.frame("fit")))
     vf = split.frame("val")
     val_tok = torch.from_numpy(tok.encode(vf, prev_ts=int(split.frame("fit")["ts_ns"][-1])))
+    fit_sp = val_sp = None
+    if args.spread_feature:
+        assert lay.dt_pos == 0, "the spread feature needs a dt-first layout"
+        fit_sp = torch.from_numpy(tok.encode_spread(split.frame("fit")))
+        val_sp = torch.from_numpy(tok.encode_spread(vf))
     counts = {k: split.frame(k).height for k in args.parts}
     fit_em = val_em = None
     if args.mask_loss != "none":
         t = time.time()
         ff = split.frame("fit")
-        fit_em = event_masks(tok, ff, fit_tok.numpy(), split.book_at(int(ff["ts_ns"][0])),
-                             args.mask_loss, events=split.events)
+        saved = args.init / "masks_fit.npz" if args.init else None
+        if saved is not None and saved.exists():  # same fit window and tokenizer
+            fit_em = EventMasks.load(str(saved))
+            assert len(fit_em.row) * lay.tokens_per_event == len(fit_tok), "fit window changed"
+        else:
+            fit_em = event_masks(tok, ff, fit_tok.numpy(),
+                                 split.book_at(int(ff["ts_ns"][0])), args.mask_loss,
+                                 events=split.events)
         val_em = event_masks(tok, vf, val_tok.numpy(), split.book_at(int(vf["ts_ns"][0])),
                              args.mask_loss, events=split.events)
         for name, em in (("fit", fit_em), ("val", val_em)):
@@ -163,8 +194,15 @@ def main() -> None:
 
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     cfg = config_for(lay, d_model=args.d_model, n_layers=args.layers, n_heads=args.heads,
-                     d_ff=4 * args.d_model, ctx=args.ctx_events * lay.tokens_per_event)
-    model = EventGPT(cfg).to(dev)
+                     d_ff=4 * args.d_model, ctx=args.ctx_events * lay.tokens_per_event,
+                     n_spread=N_SPREAD if args.spread_feature else 0)
+    model = EventGPT(cfg)
+    if args.init:
+        ck = torch.load(args.init / "model.pt", map_location="cpu")
+        missing, unexpected = model.load_state_dict(ck["state"], strict=False)
+        assert not unexpected and all(k.startswith("spread.") for k in missing), missing
+        print(f"warm start from {args.init} (step {ck['step']}), new: {missing}")
+    model = model.to(dev)
     print(f"model: {model.n_params():,} params on {dev}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95))
     warm = 50
@@ -184,7 +222,7 @@ def main() -> None:
     t0 = time.time()
     for step in range(args.steps + 1):
         if step % args.eval_every == 0 or step == args.steps:
-            ev = evaluate(model, val_tok, lay.fields, dev, val_em, lay)
+            ev = evaluate(model, val_tok, lay.fields, dev, val_em, lay, val_sp)
             ev["step"] = step
             ev["elapsed_s"] = time.time() - t0
             history.append(ev)
@@ -206,7 +244,9 @@ def main() -> None:
             g["lr"] = lr_at(step)
         b, starts = batches(fit_tok, cfg.ctx, args.batch, lay.tokens_per_event, gen)
         b = b.to(dev)
-        loss = loss_fn(model(b[:, :-1]), b[:, 1:], starts, fit_em, lay)
+        sp = windows(fit_sp, starts, cfg.ctx)
+        logits = model(b[:, :-1], spread=None if sp is None else sp.to(dev))
+        loss = loss_fn(logits, b[:, 1:], starts, fit_em, lay)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
