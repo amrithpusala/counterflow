@@ -46,7 +46,7 @@ Both runs use the same 3.4M model, 2,000 steps and the unmasked loss.
 ## Still bad
 - **Spread:** KS 0.99 for every generator. The book still thins out, so the gap between the bests stays wide.
 - **Event count:** 163k events per stream, against 93k real (1.75×). Messages are too long, though inter-arrival is close (KS 0.063).
-- **Speed:** generation runs at 245 tokens/s per stream, so a 6-minute window takes 2.8 h.
+- **Speed:** generation ran at 245 steps/s (one token per stream per step). A 6-minute window with 2 streams took 56 min; all three took 2.8 h.
 
 ## Next
 Give the model book-state features (depth at the touch, spread) as an input so it can learn to refill the touch.
