@@ -64,18 +64,38 @@ def main() -> None:
             p99 = np.mean([s.get(f"{m}/p99", np.nan) for s in sums])
             cells.append(f"{med:.4g} / {p99:.4g}")
         out.append(f"| {name} | " + " | ".join(cells) + " |")
-    out.append("\n### Decoder repairs (SimStats, mean per stream)\n")
-    keys = ["events", "snapped", "add_collisions", "dec_clipped", "uncrossed", "unmatched",
-            "one_sided"]
+    out.append("\n### Decoder repairs and invalid states (SimStats, mean per stream)\n")
+    keys = ["events", "snapped", "unmatched", "one_sided", "crossed_groups", "uncrossed",
+            "add_collisions", "dec_clipped", "far_resolved"]
     out += ["| source | " + " | ".join(keys) + " |", "|" + "---|" * (len(keys) + 1)]
     for name, ss in r["sim_stats"].items():
+        if "events" not in ss[0]:
+            continue
         out.append(f"| {name} | " + " | ".join(
-            f"{np.mean([s[k] for s in ss]):,.0f}" for k in keys) + " |")
-    g = r["generation"]
-    out.append(f"\nGeneration: {g['streams']} streams, {g['steps']:,} sampling steps in "
-               f"{g['seconds']:.0f} s ({g['tokens_per_second_per_stream']:.0f} steps/s, each step "
-               f"one token for every stream), checkpoint step {g['checkpoint_step']}, "
-               f"temperature {g['temperature']}.")
+            f"{np.mean([s.get(k, 0) for s in ss]):,.0f}" for k in keys) + " |")
+    pk = ["del_at_touch", "add_inside_spread", "del_per_add"]
+    out.append("\n### Placement (mean per stream)\n")
+    out.append("del_at_touch = share of DELs at or inside the same-side best; add_inside_spread "
+               "= share of ADDs inside the spread; del_per_add = DEL count / ADD count.\n")
+    out += ["| source | " + " | ".join(pk) + " |", "|" + "---|" * (len(pk) + 1)]
+    for name, ss in r["sim_stats"].items():
+        if pk[0] in ss[0]:
+            out.append(f"| {name} | " + " | ".join(
+                f"{np.mean([s[k] for s in ss]):.3f}" for k in pk) + " |")
+    gens = r["generation"]
+    if "steps" in gens:  # Phase 1 format: one model row
+        gens = {"model": gens}
+    out.append("")
+    for name, g in gens.items():
+        sps = g.get("steps_per_second", g.get("tokens_per_second_per_stream", 0.0))
+        out.append(f"Generation ({name}): {g['streams']} streams, {g['steps']:,} sampling steps "
+                   f"in {g['seconds']:.0f} s ({sps:.0f} steps/s; one step = one token per "
+                   f"stream), checkpoint step {g['checkpoint_step']}, temperature "
+                   f"{g['temperature']}.")
+    for name, cs in r.get("constraint", {}).items():
+        ck = list(cs[0])
+        out.append(f"\nBook mask ({name}), mean per stream: " + ", ".join(
+            f"{k}={np.mean([c[k] for c in cs]):,.0f}" for k in ck) + ".")
     if args.train:
         t = json.loads(args.train.read_text())
         out.append(f"\nTraining: {t['params']:,} params, {t['steps']} steps in "

@@ -21,18 +21,19 @@ from pathlib import Path
 
 import matplotlib
 import numpy as np
+import polars as pl
 import torch
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from counterflow import metrics as M
-from counterflow.book import replay
+from counterflow.book import EventType, replay
 from counterflow.data import load_events, split_by_minutes
 from counterflow.generate import decode_tokens, generate
 from counterflow.hawkes import HawkesBaseline
 from counterflow.model import EventGPT, ModelConfig
-from counterflow.tokenizer import Tokenizer
+from counterflow.tokenizer import Tokenizer, touch_offset
 
 PARTS = {"train": (0, 24), "floor": (18, 24), "test": (24, 30)}
 HORIZON_S = 360
@@ -56,6 +57,9 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--horizon", type=int, default=HORIZON_S, help="seconds (smoke tests)")
+    ap.add_argument("--model-modes", nargs="+", choices=["plain", "masked"],
+                    default=["plain", "masked"],
+                    help="masked = INC/DEC/DEL restricted to levels in the live book")
     args = ap.parse_args()
     args.report.mkdir(parents=True, exist_ok=True)
 
@@ -106,31 +110,52 @@ def main() -> None:
     model = EventGPT(ModelConfig(**ck["config"])).to(dev)
     model.load_state_dict(ck["state"])
     prompt = tok.encode(train)[-model.c.ctx :]
-    t = time.time()
-    g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
-                 seed=args.seed, temperature=args.temperature)
-    print(f"model generation: {g.steps:,} steps x {args.streams} streams in {g.seconds:.0f}s")
-    name = "model"
-    rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []
-    for sim in g.sims:
-        s = M.samples(replay(sim.events()), cut, end, tok.tick)
-        rows[name].append(score(real, s))
-        sims_stats[name].append(asdict(sim.stats))
-        pooled[name].append(s)
-        acfs[name].append(M.acf_abs_returns(s["returns"]))
-    gen_info = {"steps": g.steps, "seconds": g.seconds, "streams": args.streams,
-                "tokens_per_second_per_stream": g.steps / g.seconds,
-                "wall_seconds": time.time() - t, "checkpoint_step": ck["step"],
-                "checkpoint_val_loss": ck["val_loss"], "temperature": args.temperature}
+    gen_info: dict[str, dict] = {}
+    constraint_stats: dict[str, list[dict]] = {}
+    for mode in args.model_modes:
+        name = "model" if mode == "plain" else "model + book mask"
+        t = time.time()
+        g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
+                     seed=args.seed, temperature=args.temperature, constrain=mode == "masked")
+        print(f"{name}: {g.steps:,} steps x {args.streams} streams in {g.seconds:.0f}s",
+              flush=True)
+        rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []
+        for sim in g.sims:
+            r = replay(sim.events())
+            s = M.samples(r, cut, end, tok.tick)
+            rows[name].append(score(real, s))
+            sims_stats[name].append(asdict(sim.stats) | placement(r.frame, tok.tick))
+            pooled[name].append(s)
+            acfs[name].append(M.acf_abs_returns(s["returns"]))
+        if g.constraint is not None:
+            constraint_stats[name] = [asdict(c) for c in g.constraint]
+        gen_info[name] = {"steps": g.steps, "seconds": g.seconds, "streams": args.streams,
+                          "steps_per_second": g.steps / g.seconds,
+                          "wall_seconds": time.time() - t, "checkpoint_step": ck["step"],
+                          "checkpoint_val_loss": ck["val_loss"],
+                          "temperature": args.temperature}
+    sims_stats["real held-out"] = [placement(split.frame("test"), tok.tick)]
 
     result = {"real_summary": M.summary(real), "rows": rows, "sim_stats": sims_stats,
-              "generation": gen_info,
+              "generation": gen_info, "constraint": constraint_stats,
               "summaries": {k: [M.summary(x) for x in v] for k, v in pooled.items()},
               "acf": {k: [a.tolist() for a in v] for k, v in acfs.items()},
               "window": {"start_ns": cut, "end_ns": end, "seconds": args.horizon}}
     (args.report / "results.json").write_text(json.dumps(result, indent=2))
     plot(real, pooled, acfs, args.report)
     print_table(rows)
+
+
+def placement(frame: pl.DataFrame, tick: int) -> dict[str, float]:
+    """Where events land relative to the touch (same-side best of the reference book)."""
+    bb = (frame["mid2"] - frame["spread"]).to_numpy() // 2
+    ba = (frame["mid2"] + frame["spread"]).to_numpy() // 2
+    d = touch_offset(frame["price"].to_numpy(), frame["side"].to_numpy(), bb, ba, tick)
+    t = frame["type"].to_numpy()
+    n_add, n_del = int((t == EventType.ADD).sum()), int((t == EventType.DEL).sum())
+    return {"del_at_touch": float((d[t == EventType.DEL] <= 0).mean()) if n_del else 0.0,
+            "add_inside_spread": float((d[t == EventType.ADD] < 0).mean()) if n_add else 0.0,
+            "del_per_add": n_del / n_add if n_add else float("nan")}
 
 
 def print_table(rows: dict[str, list[dict]]) -> None:
@@ -150,11 +175,12 @@ def plot(real: dict, pooled: dict, acfs: dict, out: Path) -> None:
               "inter_arrival": "message inter-arrival (s)", "order_size": "ADD/INC size (BTC)",
               "vol_clustering": "30 s realized vol (bp)"}
     colors = {"real": "#111111", "model": "#1f6feb", "hawkes": "#d1495b",
-              "tokenizer ceiling (real tokens)": "#8a8a8a"}
+              "tokenizer ceiling (real tokens)": "#8a8a8a", "model + book mask": "#2a9d8f"}
     for ax, m in zip(axes.flat, M.METRICS, strict=False):
         series = {"real": real[m]}
-        for k in ("tokenizer ceiling (real tokens)", "model", "hawkes"):
-            series[k] = np.concatenate([s[m] for s in pooled[k]])
+        for k in ("tokenizer ceiling (real tokens)", "model", "model + book mask", "hawkes"):
+            if k in pooled:
+                series[k] = np.concatenate([s[m] for s in pooled[k]])
         for k, v in series.items():
             v = v[np.isfinite(v)]
             if not len(v):
