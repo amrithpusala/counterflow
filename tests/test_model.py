@@ -1,4 +1,5 @@
 import copy
+from typing import Any
 
 import numpy as np
 import pytest
@@ -27,9 +28,25 @@ def test_cached_step_matches_full_forward() -> None:
     m = EventGPT(ModelConfig(ctx=60, d_model=64, n_layers=2, n_heads=2, d_ff=128)).eval()
     x = torch.randint(2, 864, (3, 40))
     full = m(x)
-    caches: list[dict[str, torch.Tensor]] = [{} for _ in m.blocks]
+    caches: list[dict[str, Any]] = [{} for _ in m.blocks]
     steps = torch.stack([m.step(x[:, i], i % 6, caches) for i in range(40)], dim=1)
     assert torch.allclose(full, steps, atol=1e-4)
+
+
+def test_cached_step_slides_past_the_window() -> None:
+    """After the ring buffer wraps, each step equals a full forward over the last ctx tokens
+    (RoPE is relative, so absolute positions beyond ctx change nothing). One layer: deeper
+    layers cache keys computed with context older than the window, as any sliding cache."""
+    torch.manual_seed(0)
+    w = 30
+    m = EventGPT(ModelConfig(ctx=w, d_model=64, n_layers=1, n_heads=2, d_ff=128)).eval()
+    x = torch.randint(2, 864, (2, 100))
+    caches: list[dict[str, Any]] = [{} for _ in m.blocks]
+    for i in range(100):
+        got = m.step(x[:, i], i % 6, caches)
+        if i >= w - 1 and i % 7 == 0:
+            ref = m(x[:, i - w + 1 : i + 1], field0=(i - w + 1) % 6)[:, -1]
+            assert torch.allclose(got, ref, atol=1e-4), i
 
 
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))

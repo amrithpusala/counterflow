@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
@@ -201,7 +202,7 @@ def generate(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: Book, st
     cond = conditional_masks(tok.layout, dev)
     sims = [Simulator(tok, copy.deepcopy(book), start_ts, seed=seed + i) for i in range(
         n_streams)]
-    caches: list[dict[str, torch.Tensor]] = [{} for _ in model.blocks]
+    caches: list[dict[str, Any]] = [{} for _ in model.blocks]
     p = torch.from_numpy(prompt[-model.c.ctx :]).to(dev)
     logits = None
     for i, t in enumerate(p):  # prime the cache; prompt starts at field 0
@@ -256,7 +257,7 @@ def _generate_constrained(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, b
     sims = [Simulator(tok, copy.deepcopy(book), start_ts, seed=seed + i, mask=mask_mode)
             for i in range(n_streams)]
     cons = [LevelConstraint(s, mask_mode) for s in sims]
-    caches: list[dict[str, torch.Tensor]] = [{} for _ in model.blocks]
+    caches: list[dict[str, Any]] = [{} for _ in model.blocks]
     logits = None
     for i, t in enumerate(torch.from_numpy(prompt[-model.c.ctx :]).to(dev)):
         logits = model.step(t.expand(n_streams), i % tpe, caches)

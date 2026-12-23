@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -74,17 +76,25 @@ class Block(nn.Module):
         x = x + self.proj(a.transpose(1, 2).flatten(2))
         return x + self.ff(self.ln2(x))
 
-    def step(self, x: Tensor, cache: dict[str, Tensor], window: int, cos: Tensor,
+    def step(self, x: Tensor, cache: dict[str, Any], window: int, cos: Tensor,
              sin: Tensor) -> Tensor:
-        """One new token per stream. x: (B, 1, D). cache holds raw (unrotated) k and v."""
+        """One new token per stream. x: (B, 1, D); cos/sin: (1, D/2) for the token's absolute
+        position. RoPE scores depend only on relative position, so keys are cached already
+        rotated, in a ring buffer of `window` slots: a step writes one slot and attends to
+        the filled ones (all in the past, so slot order does not matter)."""
         q, k, v = self._split(self.ln1(x))
-        k_all = torch.cat([cache["k"], k], dim=2)[:, :, -window:] if "k" in cache else k
-        v_all = torch.cat([cache["v"], v], dim=2)[:, :, -window:] if "v" in cache else v
-        cache["k"], cache["v"] = k_all, v_all
-        n = k_all.shape[2]
-        q = apply_rope(q, cos[n - 1 : n], sin[n - 1 : n])
-        k_rot = apply_rope(k_all, cos[:n], sin[:n])
-        a = F.scaled_dot_product_attention(q, k_rot, v_all)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if "k" not in cache:
+            b, h, _, d = k.shape
+            cache["k"] = k.new_zeros(b, h, window, d)
+            cache["v"] = v.new_zeros(b, h, window, d)
+            cache["n"] = 0
+        n = cache["n"]
+        cache["k"][:, :, n % window] = k[:, :, 0]
+        cache["v"][:, :, n % window] = v[:, :, 0]
+        cache["n"] = n + 1
+        m = min(n + 1, window)
+        a = F.scaled_dot_product_attention(q, cache["k"][:, :, :m], cache["v"][:, :, :m])
         x = x + self.proj(a.transpose(1, 2).flatten(2))
         return x + self.ff(self.ln2(x))
 
@@ -104,7 +114,9 @@ class EventGPT(nn.Module):
         for b in self.blocks:  # GPT-2 style scaled init of residual projections
             assert isinstance(b, Block)
             nn.init.normal_(b.proj.weight, std=0.02 / math.sqrt(2 * c.n_layers))
-        cos, sin = rope_cache(c.ctx, c.d_model // c.n_heads, torch.device("cpu"))
+        hd = c.d_model // c.n_heads
+        self.inv_freq = 1.0 / (10000 ** (np.arange(0, hd, 2, dtype=np.float64) / hd))
+        cos, sin = rope_cache(c.ctx, hd, torch.device("cpu"))
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
@@ -131,12 +143,16 @@ class EventGPT(nn.Module):
         return self.head(self.ln(x))
 
     @torch.no_grad()
-    def step(self, tok: Tensor, field: int, caches: list[dict[str, Tensor]]) -> Tensor:
+    def step(self, tok: Tensor, field: int, caches: list[dict[str, Any]]) -> Tensor:
         """Feed one token per stream (B,), return next-token logits (B, V)."""
         x = self.tok(tok)[:, None] + self.field.weight[field]
+        pos = caches[0].get("n", 0)  # absolute position of this token
+        ang = pos * self.inv_freq[None, :]  # float64: exact for positions in the millions
+        cos = torch.from_numpy(np.cos(ang)).float().to(x.device)
+        sin = torch.from_numpy(np.sin(ang)).float().to(x.device)
         for b, cache in zip(self.blocks, caches, strict=True):
             assert isinstance(b, Block)
-            x = b.step(x, cache, self.c.ctx, self.cos, self.sin)  # type: ignore[arg-type]
+            x = b.step(x, cache, self.c.ctx, cos, sin)
         return self.head(self.ln(x))[:, 0]
 
 
