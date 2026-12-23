@@ -24,24 +24,67 @@ def fmt(vals: list[float], digits: int = 3) -> str:
     return f"{a.mean():.{digits}f} ± {a.std():.{digits}f}"
 
 
+RENAME = {"model + book mask": "model + level mask"}  # name used before the full mask existed
+INVALID_KEYS = ("unmatched", "snapped", "add_collisions", "crossing_adds", "one_sided",
+                "crossed_groups")
+
+
+def merge(rs: list[dict]) -> dict:
+    def ren(d: dict) -> dict:
+        return {RENAME.get(k, k): v for k, v in d.items()}
+
+    base = rs[0]
+    for k in ("rows", "sim_stats", "summaries", "acf", "generation", "constraint"):
+        base[k] = ren(base.get(k, {}))
+        for other in rs[1:]:
+            for name, v in ren(other.get(k, {})).items():
+                base[k].setdefault(name, v)
+    return base
+
+
+def invalid_cell(ss: list[dict]) -> str:
+    """Mean invalid events + states per stream. Runs from before crossing ADDs were counted
+    are a lower bound (shown with >=)."""
+    vals = [sum(s.get(k, 0) for k in INVALID_KEYS) for s in ss]
+    prefix = "" if all("crossing_adds" in s for s in ss) else "≥ "
+    return f"{prefix}{np.mean(vals):,.0f}"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--results", type=Path, required=True)
+    ap.add_argument("--results", type=Path, nargs="+", required=True,
+                    help="results.json files; later files add their model rows to the first")
     ap.add_argument("--train", type=Path)
     args = ap.parse_args()
-    r = json.loads(args.results.read_text())
+    r = merge([json.loads(p.read_text()) for p in args.results])
     rows = r["rows"]
     out = []
     for key, label in (("ks", "KS statistic (0 = identical, 1 = disjoint)"),
                        ("w1_norm", "Wasserstein-1 / std of real sample"),
                        ("w1", "Wasserstein-1 in metric units")):
         out.append(f"### {label}\n")
+        extra = key == "ks"  # book-validity and drain columns, once
         head = "| source | " + " | ".join(
-            f"{m} ({UNITS[m]})" if key == "w1" else m for m in METRICS) + " |"
-        out += [head, "|" + "---|" * (len(METRICS) + 1)]
+            f"{m} ({UNITS[m]})" if key == "w1" else m for m in METRICS) + (
+            " | invalid states | DEL per ADD | DELs at touch |" if extra else " |")
+        out += [head, "|" + "---|" * (len(METRICS) + 1 + 3 * extra)]
         for name, rs in rows.items():
-            out.append(f"| {name} | " + " | ".join(
-                fmt([x[m][key] for x in rs], 4 if key == "w1" else 3) for m in METRICS) + " |")
+            line = f"| {name} | " + " | ".join(
+                fmt([x[m][key] for x in rs], 4 if key == "w1" else 3) for m in METRICS) + " |"
+            if extra:
+                ss = r["sim_stats"].get(name, [{}])
+                has_p = "del_per_add" in ss[0]
+                line += (f" {invalid_cell(ss) if 'events' in ss[0] else '—'} | "
+                         + (f"{fmt([x['del_per_add'] for x in ss], 2)} | "
+                            f"{fmt([100 * x['del_at_touch'] for x in ss], 1)}% |"
+                            if has_p else "— | — |"))
+            out.append(line)
+        if "real held-out" in r["sim_stats"]:
+            rp = r["sim_stats"]["real held-out"][0]
+            if extra:
+                out.append("| real held-out | " + " | ".join("—" for _ in METRICS)
+                           + f" | 0 | {rp['del_per_add']:.2f} | "
+                           f"{100 * rp['del_at_touch']:.1f}% |")
         out.append("")
     out.append("### Volatility clustering: mean |ACF(|r|) gap| over lags 1-30 s\n")
     out += ["| source | acf gap |", "|---|---|"]
@@ -65,8 +108,12 @@ def main() -> None:
             cells.append(f"{med:.4g} / {p99:.4g}")
         out.append(f"| {name} | " + " | ".join(cells) + " |")
     out.append("\n### Decoder repairs and invalid states (SimStats, mean per stream)\n")
-    keys = ["events", "snapped", "unmatched", "one_sided", "crossed_groups", "uncrossed",
-            "add_collisions", "dec_clipped", "far_resolved"]
+    out.append("invalid = unmatched + snapped + add_collisions + crossing_adds + one_sided + "
+               "crossed_groups (target 0). dec_clipped is a size repair, counted separately. "
+               "Runs made before crossing_adds was counted show it as 0, so their invalid count "
+               "is a lower bound.\n")
+    keys = ["events", "snapped", "unmatched", "add_collisions", "crossing_adds", "one_sided",
+            "crossed_groups", "uncrossed", "dec_clipped", "far_resolved", "far_redrawn"]
     out += ["| source | " + " | ".join(keys) + " |", "|" + "---|" * (len(keys) + 1)]
     for name, ss in r["sim_stats"].items():
         if "events" not in ss[0]:
