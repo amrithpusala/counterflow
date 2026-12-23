@@ -79,27 +79,41 @@ def test_generation_does_not_mutate_input_book() -> None:
     assert (dict(b.sides[0]), dict(b.sides[1])) == before
 
 
-@pytest.mark.parametrize("layout", sorted(LAYOUTS))
-def test_constrained_generation_never_misses_a_level(layout: str) -> None:
-    """With the book mask, even an untrained model can only name existing levels: no INC/DEC/
-    DEL is snapped. (ADD stays unconstrained, so a random model can still cross and empty a
-    side of this small synthetic book; that is counted as one_sided, not tested here.)"""
+def _gen(layout: str, mask: str, n_streams: int = 2):
     ev = random_stream(n_msgs=300, seed=9)
     f = replay(ev).frame
     tok = Tokenizer.fit(f, layout)
     torch.manual_seed(0)
     m = EventGPT(config_for(tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2, d_ff=64))
     start = int(f["ts_ns"][-1])
-    g = generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
-                 horizon_ns=10**15, n_streams=2, seed=1, max_tokens=6 * 1500,
-                 constrain=True)
+    return generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
+                    horizon_ns=10**15, n_streams=n_streams, seed=1, max_tokens=6 * 1500,
+                    mask=mask)
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_level_mask_never_misses_a_level(layout: str) -> None:
+    """INC/DEC/DEL masked to existing levels: even an untrained model snaps nothing."""
+    g = _gen(layout, "levels")
     assert g.constraint is not None
     for sim, cs in zip(g.sims, g.constraint, strict=True):
-        assert sim.stats.events > 0
+        assert sim.stats.events > 0 and cs.constrained_events > 0
         assert sim.stats.snapped == 0 and sim.stats.unmatched == 0
-        assert cs.constrained_events > 0
-        assert replay(sim.events()).crossed_states == 0  # repaired at every message end
-    # unconstrained, the same untrained model misses levels constantly
-    g2 = generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
-                  horizon_ns=10**15, n_streams=1, seed=1, max_tokens=6 * 1500)
-    assert g2.sims[0].stats.snapped > 0
+    assert _gen(layout, "none", 1).sims[0].stats.snapped > 0  # unmasked, it misses constantly
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_full_mask_gives_zero_invalid_book_states(layout: str) -> None:
+    """With ADDs masked too, an untrained model (random logits) can't produce one invalid
+    event or book state: no snapped/unmatched op, no ADD on a level or through the opposite
+    best, no crossed message end, no empty side. Replay of the output agrees."""
+    g = _gen(layout, "full")
+    assert g.constraint is not None
+    for sim, cs in zip(g.sims, g.constraint, strict=True):
+        assert sim.stats.events > 200 and cs.fallback == 0
+        assert sim.stats.invalid() == 0, sim.stats
+        assert sim.stats.uncrossed == 0
+        r = replay(sim.events())
+        assert r.crossed_states == 0 and r.one_sided_skipped == 0
+    unmasked = _gen(layout, "none", 1).sims[0].stats
+    assert unmasked.invalid() > 0

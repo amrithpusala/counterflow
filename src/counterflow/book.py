@@ -115,16 +115,27 @@ class Replay:
     snapshot_count: int = 0
     crossed_states: int = 0  # timestamp groups that ended with bid >= ask
     one_sided_skipped: int = 0  # events while a side was empty
+    canonical_violations: int = 0  # groups touching one price twice (left in feed order)
 
 
 _EVENT_COLS = ("ts_ns", "side", "price", "size", "type", "delta", "mid2", "spread")
 
 
-def replay(events: pl.DataFrame) -> Replay:
+# order of event types inside a message in the canonical frame: removals first
+_CANONICAL_RANK = {EventType.DEL: 0, EventType.DEC: 1, EventType.INC: 2, EventType.ADD: 3}
+
+
+def replay(events: pl.DataFrame, canonical: bool = True) -> Replay:
     """Replay events (columns side, flags, price, size, exchange_ts_ns) in order.
 
     Snapshot events reset the book and are not emitted. Events before the first snapshot are
     skipped. Crossed group-end states are counted, never repaired.
+
+    canonical: reorder the frame inside each timestamp group as DEL, DEC, INC, ADD (stable).
+    A Coinbase message never touches a price twice, so this is lossless: the book at every
+    message end is unchanged. In this order no ADD crosses the live book, which is what lets
+    the book-constrained decoder reject crossing ADDs without rejecting any real event.
+    `canonical_violations` counts groups that touch a price twice (then order is kept).
     """
     book = Book()
     seen_snapshot = in_snapshot = False
@@ -183,8 +194,25 @@ def replay(events: pl.DataFrame) -> Replay:
             out[k].append(v)
     close_group()
     r.frame = pl.DataFrame({k: np.asarray(v, dtype=np.int64) for k, v in out.items()})
+    if canonical and r.frame.height:
+        r.frame, r.canonical_violations = _canonical(r.frame)
     r.states = pl.DataFrame({k: np.asarray(v, dtype=np.int64) for k, v in st.items()})
     return r
+
+
+def _canonical(frame: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+    ts = frame["ts_ns"].to_numpy()
+    group = np.concatenate([[0], np.cumsum(ts[1:] != ts[:-1])])
+    rank = np.zeros(len(ts), dtype=np.int64)
+    t = frame["type"].to_numpy()
+    for et, k in _CANONICAL_RANK.items():
+        rank[t == int(et)] = k
+    g = pl.DataFrame({"g": group, "side": frame["side"], "price": frame["price"]})
+    dup = g.group_by("g", "side", "price").len().filter(pl.col("len") > 1)["g"].unique()
+    bad = np.isin(group, dup.to_numpy())
+    rank[bad] = 0  # keep feed order inside groups that touch a price twice
+    order = np.lexsort((np.arange(len(ts)), rank, group))
+    return frame[order], len(dup)
 
 
 def book_at(events: pl.DataFrame, ts_ns: int) -> Book:
