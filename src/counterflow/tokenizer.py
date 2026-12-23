@@ -18,6 +18,7 @@ timestamp group, see counterflow.book.replay.
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -121,6 +122,33 @@ class Layout:
         """Offsets -> the two level tokens of each."""
         raise NotImplementedError
 
+    def price_of(self, offsets: np.ndarray, side: int, bb: int, ba: int,
+                 tick: int) -> np.ndarray:
+        """Vectorized inverse of price_offsets."""
+        raise NotImplementedError
+
+    def kind_tokens(self, etype: int, side: int) -> list[tuple[int, int]]:
+        """(position, token) pairs that commit an event to (etype, side)."""
+        raise NotImplementedError
+
+    @functools.cached_property
+    def lossless_table(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Every offset with an exact encoding, and its two level tokens."""
+        off = np.arange(-EXACT_MAX + 1, EXACT_MAX, dtype=np.int64)
+        a, b = self.level_pair(off)
+        return off, a, b
+
+    @functools.cached_property
+    def far_table(self) -> list[tuple[int, int, int, int, int]]:
+        """(first token, second token, sign, lowest magnitude, highest magnitude) per far bin."""
+        hi = [*FAR_EDGES[1:].tolist(), 2**40]
+        out = []
+        for sign in (1, -1):
+            for k, lo in enumerate(FAR_EDGES.tolist()):
+                a, b = self.level_pair(np.array([sign * lo], dtype=np.int64))
+                out.append((int(a[0]), int(b[0]), sign, int(lo), int(hi[k]) - 1))
+        return out
+
     def encode_head(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
         """(N, tokens_per_event - 2) tokens: everything before [size] [dt]."""
         raise NotImplementedError
@@ -167,6 +195,17 @@ class MidBlock(Layout):
     def price_offsets(self, price: np.ndarray, side: int, bb: int, ba: int,
                       tick: int) -> np.ndarray:
         return tick_offset(price, np.full_like(price, bb + ba), tick)
+
+    def price_of(self, offsets: np.ndarray, side: int, bb: int, ba: int,
+                 tick: int) -> np.ndarray:
+        mid2 = bb + ba
+        if mid2 % (2 * tick) == 0:
+            return mid2 // 2 + offsets * tick
+        lo = (mid2 // 2 // tick) * tick
+        return lo + np.where(offsets > 0, offsets, offsets + 1) * tick
+
+    def kind_tokens(self, etype: int, side: int) -> list[tuple[int, int]]:
+        return [(0, self.type0 + etype), (1, self.side0 + side)]
 
     def level_pair(self, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mag = np.abs(offsets)
@@ -238,6 +277,13 @@ class Touch(Layout):
     def price_offsets(self, price: np.ndarray, side: int, bb: int, ba: int,
                       tick: int) -> np.ndarray:
         return (bb - price) // tick if side == BID else (price - ba) // tick
+
+    def price_of(self, offsets: np.ndarray, side: int, bb: int, ba: int,
+                 tick: int) -> np.ndarray:
+        return bb - offsets * tick if side == BID else ba + offsets * tick
+
+    def kind_tokens(self, etype: int, side: int) -> list[tuple[int, int]]:
+        return [(0, self.kind0 + 2 * etype + side)]
 
     def level_pair(self, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         d = offsets
@@ -394,7 +440,18 @@ class SimStats:
     uncrossed: int = 0  # opposite levels removed at group end because the book crossed
     one_sided: int = 0  # events skipped because a side of the reference book was empty
     crossed_groups: int = 0  # messages that ended with the book crossed (before repair)
-    far_resolved: int = 0  # constrained mode: far-bin INC/DEC/DEL mapped to an existing level
+    far_resolved: int = 0  # masked: far-bin INC/DEC/DEL mapped to an existing level
+    crossing_adds: int = 0  # ADDs at or through the opposite best of the live book
+    far_redrawn: int = 0  # full mask: far-bin ADD magnitude redrawn to a free, uncrossed price
+
+    def invalid(self) -> int:
+        """Events and message ends a real book can't produce (target 0 under the full mask).
+        dec_clipped is a size repair, not a book-state one, and is reported separately."""
+        return (self.unmatched + self.snapped + self.add_collisions + self.crossing_adds
+                + self.one_sided + self.crossed_groups)
+
+
+MASKS = ("none", "levels", "full")
 
 
 class Simulator:
@@ -407,11 +464,14 @@ class Simulator:
     """
 
     def __init__(self, tok: Tokenizer, book: Book, start_ts: int, seed: int = 0,
-                 constrained: bool = False) -> None:
-        """constrained: the tokens come from book-constrained sampling, so an INC/DEC/DEL in a
-        far bin names an existing level in that bin; pick one instead of sampling a price."""
+                 mask: str = "none") -> None:
+        """mask: how the tokens were sampled (see generate.LevelConstraint). A far-bin level
+        token names a range of prices, and the decoder picks one: with "levels" or "full" an
+        INC/DEC/DEL takes an existing level in that range, and with "full" an ADD takes a free
+        price that does not cross. With "none" both draw from the train reservoir."""
+        assert mask in MASKS
         self.tok = tok
-        self.constrained = constrained
+        self.mask = mask
         self.book = book
         self.ts = start_ts
         self.rng = np.random.default_rng(seed)
@@ -425,18 +485,41 @@ class Simulator:
         self._sample_far: SampleFar = self._far
 
     def _far(self, b: int, sign: int) -> int:
-        """Far-bin magnitude: an existing level's for constrained INC/DEC/DEL, else sampled."""
+        """Far-bin magnitude for the event being decoded (see `mask` in __init__)."""
         p = self._pending
-        if self.constrained and p is not None and p[0] != EventType.ADD:
+        if p is not None and self.mask != "none" and p[0] != EventType.ADD:
             _, side, bb, ba = p
             prices = np.fromiter(self.book.sides[side].keys(), dtype=np.int64)
             off = self.tok.layout.price_offsets(prices, side, bb, ba, self.tok.tick)
-            mag = np.abs(off)
-            ok = (np.sign(off) == sign) & (mag >= EXACT_MAX) & (_far_bin(mag) == b)
+            mags = np.abs(off)
+            ok = (np.sign(off) == sign) & (mags >= EXACT_MAX) & (_far_bin(mags) == b)
             if ok.any():
                 self.stats.far_resolved += 1
-                return int(self.rng.choice(mag[ok]))
-        return self.tok.sample("far", b, self.rng)
+                return int(self.rng.choice(mags[ok]))
+        mag = self.tok.sample("far", b, self.rng)
+        if p is not None and self.mask == "full" and p[0] == EventType.ADD:
+            _, side, bb, ba = p
+            if not self.add_ok(side, self._far_price(side, sign * mag, bb, ba)):
+                lo, hi = next((lo, hi) for _, _, sg, lo, hi in self.tok.layout.far_table
+                              if sg == sign and _far_bin(np.array([lo]))[0] == b)
+                tries = self.rng.integers(lo, min(hi, 2 * lo) + 1, size=64)
+                res = np.asarray(self.tok.reservoirs["far"][b], dtype=np.int64)
+                for m in [*self.rng.permutation(res), *tries]:
+                    if self.add_ok(side, self._far_price(side, sign * int(m), bb, ba)):
+                        self.stats.far_redrawn += 1
+                        return int(m)
+        return mag
+
+    def _far_price(self, side: int, off: int, bb: int, ba: int) -> int:
+        lay = self.tok.layout
+        return int(lay.price_of(np.array([off], dtype=np.int64), side, bb, ba, self.tok.tick)[0])
+
+    def add_ok(self, side: int, price: int) -> bool:
+        """An ADD a real book allows: a free price strictly inside the opposite best."""
+        if price <= 0 or self.book.size_at(side, price):
+            return False
+        opp = self.book.best_ask() if side == BID else self.book.best_bid()
+        return opp is None or (price < opp if side == BID else price > opp)
 
     def _snapshot_rows(self) -> pl.DataFrame:
         rows: dict[str, list[int]] = {k: [] for k in self.rows}
@@ -503,6 +586,8 @@ class Simulator:
         if etype == EventType.ADD:
             if prev:
                 self.stats.add_collisions += 1
+            elif not self.add_ok(side, price):
+                self.stats.crossing_adds += 1
             new = prev + qty
         else:
             if prev == 0:
