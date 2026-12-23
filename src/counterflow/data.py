@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,7 +46,8 @@ class Split:
         return book_at(self.events, ts_ns)
 
 
-def split_by_minutes(events: pl.DataFrame, parts: dict[str, tuple[float, float]]) -> Split:
+def split_by_minutes(events: pl.DataFrame,
+                     parts: Mapping[str, tuple[float, float]]) -> Split:
     """parts: name -> (start_min, end_min) measured from the first replayed event."""
     r = replay(events)
     t0 = int(r.frame["ts_ns"][0])
