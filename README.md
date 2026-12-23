@@ -29,6 +29,22 @@ uv run python scripts/evaluate.py --data $DATA --run runs/phase1 --report report
 
 W&B runs in offline mode under `runs/<name>/wandb/`. Run `wandb sync` on one to upload it.
 
+## Serving and impact (CPU)
+
+```sh
+uv run python scripts/make_tiny_run.py /tmp/tiny        # random tiny model + example request
+CF_RUN_DIR=/tmp/tiny uv run uvicorn counterflow.serve.app:app --port 8000
+curl -s -X POST localhost:8000/simulate -H 'content-type: application/json' -d @/tmp/tiny/request.json
+
+uv run python scripts/impact.py --data $DATA --run runs/phase2 --report reports/impact-phase2
+uv run python scripts/check_fidelity.py                 # CI gate on reports/ (--update to re-baseline)
+```
+
+`POST /simulate` takes a book snapshot (plus optional recent updates) and an optional buy or
+sell order, and returns paired with- and without-order paths, fills and impact, under the full
+book mask. Docker: `Dockerfile`. Modal: `docs/deploy-modal.md`. Tracing: OpenTelemetry via the
+standard `OTEL_*` variables. Decisions and roadmap: `docs/decisions.md`.
+
 ## What is where
 
 - `src/counterflow/io/segment.py`: TickVault segment reader (CRC32C framing, event codec v1)
@@ -37,4 +53,6 @@ W&B runs in offline mode under `runs/<name>/wandb/`. Run `wandb sync` on one to 
 - `src/counterflow/hawkes.py`: Hawkes baseline
 - `src/counterflow/model.py`: EventGPT, 3.4M params (RoPE, sliding-window KV cache)
 - `src/counterflow/generate.py`: grammar-masked sampling, decoded against a live book
+- `src/counterflow/rollout.py`, `serve/`: paired counterfactual rollouts and the FastAPI service
+- `src/counterflow/impact.py`, `fidelity.py`: square-root-law harness and the CI regression gate
 - `src/counterflow/metrics.py`: spread, returns, inter-arrival, order size, volatility clustering
