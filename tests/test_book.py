@@ -118,3 +118,28 @@ def test_canonical_order_never_crosses_the_live_book() -> None:
         if ts not in bad and bb is not None and ba is not None and bb >= ba:
             crossings += 1
     assert crossings == 0
+
+
+def test_book_arrays_track_every_change() -> None:
+    """The numpy mirror equals the sorted levels after any mix of ADD/INC/DEC/DEL, uncross
+    and clear."""
+    import numpy as np
+
+    from counterflow.book import ASK, BID, Book
+
+    rng = np.random.default_rng(0)
+    b = Book()
+    for s in (BID, ASK):
+        b.arrays(s)  # build early, so every later change goes through the mirror
+    for i in range(3000):
+        side = int(rng.integers(2))
+        price = int(rng.integers(90, 110)) + (0 if side == BID else 15)
+        b.apply(side, price, int(rng.integers(0, 4)))
+        if i == 1500:
+            b.uncross(BID, 112)
+        if i == 2500:
+            b.clear()
+        for s in (BID, ASK):
+            keys, sizes = b.arrays(s)
+            assert keys.tolist() == list(b.sides[s].keys())
+            assert sizes.tolist() == list(b.sides[s].values())

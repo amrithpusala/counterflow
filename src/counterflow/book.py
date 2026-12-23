@@ -30,10 +30,25 @@ class EventType(IntEnum):
 class Book:
     def __init__(self) -> None:
         self.sides: tuple[SortedDict, SortedDict] = (SortedDict(), SortedDict())
+        # numpy mirror of each side (prices ascending, sizes), built on first use by arrays()
+        # and then kept in step by apply(); None when not built
+        self._arr: list[tuple[np.ndarray, np.ndarray] | None] = [None, None]
 
     def clear(self) -> None:
         self.sides[BID].clear()
         self.sides[ASK].clear()
+        self._arr = [None, None]
+
+    def arrays(self, side: int) -> tuple[np.ndarray, np.ndarray]:
+        """(prices ascending, sizes) of one side as int64 arrays. Read-only: the book updates
+        them in place as events apply, so the first call is O(levels) and later ones O(1)."""
+        a = self._arr[side]
+        if a is None:
+            lv = self.sides[side]
+            a = (np.fromiter(lv.keys(), dtype=np.int64, count=len(lv)),
+                 np.fromiter(lv.values(), dtype=np.int64, count=len(lv)))
+            self._arr[side] = a
+        return a
 
     def best_bid(self) -> int | None:
         b = self.sides[BID]
@@ -74,8 +89,10 @@ class Book:
             if prev == 0:
                 return EventType.NOOP, 0
             del levels[price]
+            self._mirror(side, price, 0, prev)
             return EventType.DEL, -prev
         levels[price] = size
+        self._mirror(side, price, size, prev)
         if prev == 0:
             return EventType.ADD, size
         if size > prev:
@@ -84,10 +101,24 @@ class Book:
             return EventType.DEC, size - prev
         return EventType.NOOP, 0
 
+    def _mirror(self, side: int, price: int, size: int, prev: int) -> None:
+        a = self._arr[side]
+        if a is None:
+            return
+        keys, sizes = a
+        i = int(np.searchsorted(keys, price))
+        if size == 0:
+            self._arr[side] = (np.delete(keys, i), np.delete(sizes, i))
+        elif prev == 0:
+            self._arr[side] = (np.insert(keys, i, price), np.insert(sizes, i, size))
+        else:
+            sizes[i] = size
+
     def uncross(self, side: int, price: int) -> list[int]:
         """Remove opposite-side levels at or through `price`, as a marketable order would.
         Returns the removed prices. Real data never needs this; generated streams do."""
         opp = self.sides[1 - side]
+        self._arr[1 - side] = None  # rare (generated streams only): rebuilt on next use
         removed: list[int] = []
         if side == BID:
             while opp and opp.peekitem(0)[0] <= price:
