@@ -57,9 +57,9 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--horizon", type=int, default=HORIZON_S, help="seconds (smoke tests)")
-    ap.add_argument("--model-modes", nargs="+", choices=["plain", "masked"],
-                    default=["plain", "masked"],
-                    help="masked = INC/DEC/DEL restricted to levels in the live book")
+    ap.add_argument("--model-modes", nargs="+", choices=["none", "levels", "full"],
+                    default=["none", "levels", "full"],
+                    help="book mask during generation (see generate.LevelConstraint)")
     args = ap.parse_args()
     args.report.mkdir(parents=True, exist_ok=True)
 
@@ -82,10 +82,12 @@ def main() -> None:
     pooled["noise floor (real 18-24 min)"] = [floor]
 
     test_tokens = tok.encode(split.frame("test"), prev_ts=start_ts)
-    sim = decode_tokens(tok, test_tokens, book, start_ts, end - start_ts, seed=args.seed)
+    sim = decode_tokens(tok, test_tokens, book, start_ts, end - start_ts, seed=args.seed,
+                        mask="full")  # far-bin prices resolved against the book
     s = M.samples(replay(sim.events()), cut, end, tok.tick)
     rows["tokenizer ceiling (real tokens)"] = [score(real, s)]
-    sims_stats["tokenizer ceiling (real tokens)"] = [asdict(sim.stats)]
+    sims_stats["tokenizer ceiling (real tokens)"] = [asdict(sim.stats)
+                                                     | {"invalid": sim.stats.invalid()}]
     pooled["tokenizer ceiling (real tokens)"] = [s]
 
     with open(args.run / "hawkes.pkl", "rb") as fh:
@@ -100,7 +102,8 @@ def main() -> None:
         sim = decode_tokens(tok, toks, book, start_ts, end - start_ts, seed=args.seed + i)
         s = M.samples(replay(sim.events()), cut, end, tok.tick)
         rows[name].append(score(real, s))
-        sims_stats[name].append(asdict(sim.stats))
+        sims_stats[name].append(asdict(sim.stats) | {"invalid": sim.stats.invalid()}
+                                | placement(replay(sim.events()).frame, tok.tick))
         pooled[name].append(s)
         acfs[name].append(M.acf_abs_returns(s["returns"]))
     print("hawkes done", flush=True)
@@ -113,10 +116,11 @@ def main() -> None:
     gen_info: dict[str, dict] = {}
     constraint_stats: dict[str, list[dict]] = {}
     for mode in args.model_modes:
-        name = "model" if mode == "plain" else "model + book mask"
+        name = {"none": "model", "levels": "model + level mask",
+                "full": "model + full mask"}[mode]
         t = time.time()
         g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
-                     seed=args.seed, temperature=args.temperature, constrain=mode == "masked")
+                     seed=args.seed, temperature=args.temperature, mask=mode)
         print(f"{name}: {g.steps:,} steps x {args.streams} streams in {g.seconds:.0f}s",
               flush=True)
         rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []
@@ -124,7 +128,8 @@ def main() -> None:
             r = replay(sim.events())
             s = M.samples(r, cut, end, tok.tick)
             rows[name].append(score(real, s))
-            sims_stats[name].append(asdict(sim.stats) | placement(r.frame, tok.tick))
+            sims_stats[name].append(asdict(sim.stats) | {"invalid": sim.stats.invalid()}
+                                    | placement(r.frame, tok.tick))
             pooled[name].append(s)
             acfs[name].append(M.acf_abs_returns(s["returns"]))
         if g.constraint is not None:
