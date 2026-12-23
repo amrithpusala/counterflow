@@ -66,6 +66,10 @@ class LevelConstraint:
         bad = {(et, sd) for sd in (BID, ASK) for et in (EventType.INC, EventType.DEC,
                                                          EventType.DEL)
                if len(book.sides[sd]) <= (1 if et == EventType.DEL else 0)}
+        for sd in (BID, ASK):  # a DEC leaves at least 1 unit, so it needs a level of >= 2
+            if (EventType.DEC, sd) not in bad and not any(
+                    q >= 2 for q in book.sides[sd].values()):
+                bad.add((EventType.DEC, sd))
         if not bad:
             return []
         pos = len(prefix)
@@ -87,6 +91,9 @@ class LevelConstraint:
         if etype == EventType.ADD and self.mask != "full":
             return None
         keys = np.fromiter(sim.book.sides[side].keys(), dtype=np.int64)
+        if etype == EventType.DEC and self.mask == "full":  # a DEC of a 1-unit level is a no-op
+            sizes = np.fromiter(sim.book.sides[side].values(), dtype=np.int64)
+            keys = keys[sizes >= 2]
         bb_b, ba_b, rm_side, rm_lo, rm_hi = sim.ref_if_new_group()
         refs = []
         if sim.ref[0] is not None and sim.ref[1] is not None:
