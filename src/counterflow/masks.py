@@ -16,10 +16,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import polars as pl
+import torch
 
 from counterflow.book import Book
 from counterflow.generate import LevelConstraint
-from counterflow.tokenizer import Simulator, Tokenizer
+from counterflow.tokenizer import Layout, Simulator, Tokenizer
 
 DT_ANY, DT_SAME, DT_NEW = 0, 1, 2
 
@@ -118,3 +119,32 @@ def _book_before(events: pl.DataFrame, ts_ns: int) -> Book:
     from counterflow.book import book_at
 
     return book_at(events, ts_ns)
+
+
+def allowed_matrix(em: EventMasks, event: torch.Tensor, fld: torch.Tensor, lay: Layout,
+                   vocab: int) -> torch.Tensor:
+    """(N, vocab) bool: tokens allowed as the target at each position, given the event index
+    and field of each target. Unconstrained positions allow everything (the plain loss); a
+    constrained level or dt position allows exactly what generation would."""
+    p1, p2 = lay.level_pos
+    dt_pos = lay.tokens_per_event - 1
+    n = len(event)
+    allowed = torch.ones(n, vocab, dtype=torch.bool)
+    row = torch.from_numpy(em.row)[event]
+    shifts = torch.arange(7, -1, -1, dtype=torch.uint8)
+    for pos, bits, (lo, hi) in ((p1, em.first, em.first_range),
+                                (p2, em.second, em.second_range)):
+        sel = torch.nonzero((fld == pos) & (row >= 0))[:, 0]
+        if len(sel) == 0:
+            continue
+        packed = torch.from_numpy(bits)[row[sel]]  # (k, nbytes)
+        unpacked = ((packed[:, :, None] >> shifts) & 1).flatten(1)[:, : hi - lo].bool()
+        allowed[sel] = False
+        allowed[sel, lo:hi] = unpacked
+    rule = torch.from_numpy(em.dt_rule)[event]
+    for r, (lo, hi) in ((DT_SAME, (lay.dt0, lay.dt0 + 1)), (DT_NEW, (lay.dt0 + 1, vocab))):
+        sel = torch.nonzero((fld == dt_pos) & (rule == r))[:, 0]
+        if len(sel):
+            allowed[sel] = False
+            allowed[sel, lo:hi] = True
+    return allowed

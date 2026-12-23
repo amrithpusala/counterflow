@@ -22,22 +22,39 @@ import wandb
 
 from counterflow.data import load_events, split_by_minutes
 from counterflow.hawkes import HawkesBaseline
+from counterflow.masks import EventMasks, allowed_matrix, event_masks
 from counterflow.model import EventGPT, config_for
-from counterflow.tokenizer import LAYOUTS, Tokenizer
+from counterflow.tokenizer import LAYOUTS, Layout, Tokenizer
 
 PARTS = {"train": (0, 24), "fit": (0, 22), "val": (22, 24), "test": (24, 30)}
 
 
 def batches(tokens: torch.Tensor, ctx: int, bsz: int, tpe: int,
-            gen: torch.Generator) -> torch.Tensor:
+            gen: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
     n_events = (len(tokens) - ctx - 1) // tpe
     starts = torch.randint(0, n_events, (bsz,), generator=gen) * tpe
-    return torch.stack([tokens[s : s + ctx + 1] for s in starts.tolist()])
+    return torch.stack([tokens[s : s + ctx + 1] for s in starts.tolist()]), starts
+
+
+def loss_fn(logits: torch.Tensor, tgt: torch.Tensor, starts: torch.Tensor,
+            em: EventMasks | None, lay: Layout, reduction: str = "mean") -> torch.Tensor:
+    """Cross entropy; with masks, each constrained level/dt target's softmax only runs over
+    the tokens the book mask allows (the same support as at generation)."""
+    if em is not None:
+        tpe = lay.tokens_per_event
+        pos = starts[:, None] + 1 + torch.arange(tgt.shape[1])[None, :]  # absolute token idx
+        allowed = allowed_matrix(em, (pos // tpe).flatten(), (pos % tpe).flatten(), lay,
+                                 logits.shape[-1]).to(logits.device)
+        logits = logits.flatten(0, 1).masked_fill(~allowed, float("-inf"))
+    else:
+        logits = logits.flatten(0, 1)
+    return F.cross_entropy(logits, tgt.flatten(), reduction=reduction)
 
 
 @torch.no_grad()
 def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
-             dev: torch.device) -> dict:
+             dev: torch.device, em: EventMasks | None = None,
+             lay: Layout | None = None) -> dict:
     """Mean loss (nats/token) over non-overlapping windows, overall and per field, plus bits
     per event (the sum of per-field losses / ln 2), which is comparable across layouts."""
     ctx = model.c.ctx
@@ -46,18 +63,25 @@ def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
     n = (len(tokens) - 1) // ctx
     win = torch.stack([tokens[i * ctx : i * ctx + ctx + 1] for i in range(n)])
     tot = torch.zeros(tpe)
+    raw = torch.zeros(tpe)
     cnt = torch.zeros(tpe)
     hit = torch.zeros(tpe)
     for i in range(0, n, 32):
         b = win[i : i + 32].to(dev)
         logits = model(b[:, :-1])
         tgt = b[:, 1:]
-        loss = F.cross_entropy(logits.flatten(0, 1), tgt.flatten(), reduction="none")
+        plain = F.cross_entropy(logits.flatten(0, 1), tgt.flatten(), reduction="none")
+        if em is not None and lay is not None:
+            starts = torch.arange(i, min(i + 32, n)) * ctx
+            loss = loss_fn(logits, tgt, starts, em, lay, reduction="none")
+        else:
+            loss = plain
         field = (torch.arange(1, ctx + 1, device=dev) % tpe).expand_as(tgt)
         ok = (logits.argmax(-1) == tgt).float()
         for f in range(tpe):
             m = (field == f).flatten()
             tot[f] += loss[m].sum().cpu()
+            raw[f] += plain[m].sum().cpu()
             cnt[f] += m.sum().cpu()
             hit[f] += ok.flatten()[m].sum().cpu()
     model.train()
@@ -66,6 +90,10 @@ def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
         out[f"loss/{name}"] = float(tot[f] / cnt[f])
         out[f"acc/{name}"] = float(hit[f] / cnt[f])
     out["bits_per_event"] = sum(out[f"loss/{n}"] for n in fields) / math.log(2)
+    # without the book mask (equal to the above when training is unmasked)
+    out["bits_per_event_unmasked"] = float((raw / cnt).sum()) / math.log(2)
+    for f, name in enumerate(fields):
+        out[f"loss_unmasked/{name}"] = float(raw[f] / cnt[f])
     return out
 
 
@@ -85,6 +113,9 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--ctx-events", type=int, default=170)
+    ap.add_argument("--mask-loss", choices=["none", "levels"], default="levels",
+                    help="levels: INC/DEC/DEL level targets (and the dt they imply) are "
+                         "scored only over levels that exist in the real book")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -109,6 +140,23 @@ def main() -> None:
     vf = split.frame("val")
     val_tok = torch.from_numpy(tok.encode(vf, prev_ts=int(split.frame("fit")["ts_ns"][-1])))
     counts = {k: split.frame(k).height for k in PARTS}
+    fit_em = val_em = None
+    if args.mask_loss != "none":
+        t = time.time()
+        ff = split.frame("fit")
+        fit_em = event_masks(tok, ff, fit_tok.numpy(), split.book_at(int(ff["ts_ns"][0])),
+                             args.mask_loss, events=split.events)
+        val_em = event_masks(tok, vf, val_tok.numpy(), split.book_at(int(vf["ts_ns"][0])),
+                             args.mask_loss, events=split.events)
+        for name, em in (("fit", fit_em), ("val", val_em)):
+            bad = sum(em.violations.values())
+            print(f"masks {name}: {int((em.row >= 0).sum()):,} constrained events, "
+                  f"violations {em.violations}, resyncs {em.resyncs}", flush=True)
+            if bad:
+                raise SystemExit(f"real tokens outside the {args.mask_loss} mask: refusing to "
+                                 "train with an infinite loss")
+        fit_em.save(str(args.out / "masks_fit.npz"))
+        print(f"masks: {time.time() - t:.0f}s")
     print(f"events: {counts}; tokens fit={len(fit_tok)} val={len(val_tok)}")
 
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -134,7 +182,7 @@ def main() -> None:
     t0 = time.time()
     for step in range(args.steps + 1):
         if step % args.eval_every == 0 or step == args.steps:
-            ev = evaluate(model, val_tok, lay.fields, dev)
+            ev = evaluate(model, val_tok, lay.fields, dev, val_em, lay)
             ev["step"] = step
             ev["elapsed_s"] = time.time() - t0
             history.append(ev)
@@ -148,13 +196,15 @@ def main() -> None:
             print(f"step {step:5d} val {ev['loss']:.4f} "
                   + " ".join(f"{f}={ev[f'loss/{f}']:.3f}" for f in lay.fields)
                   + f" bits/event={ev['bits_per_event']:.2f}"
+                  + f" (unmasked {ev['bits_per_event_unmasked']:.2f})"
                   + f" [{ev['elapsed_s']:.0f}s]{mark}", flush=True)
         if step == args.steps:
             break
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
-        b = batches(fit_tok, cfg.ctx, args.batch, lay.tokens_per_event, gen).to(dev)
-        loss = F.cross_entropy(model(b[:, :-1]).flatten(0, 1), b[:, 1:].flatten())
+        b, starts = batches(fit_tok, cfg.ctx, args.batch, lay.tokens_per_event, gen)
+        b = b.to(dev)
+        loss = loss_fn(model(b[:, :-1]), b[:, 1:], starts, fit_em, lay)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
