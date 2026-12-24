@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "GPT-style generator of L2 order book event streams, used as a counterfactual market simulator"
 readme = "README.md"
 authors = [
-    { name = "Amrith Pusala", email = "amrith.pusala101@gmail.com" }
+    { name = "Amrith Pusala", email = "67651072+amrithpusala@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
