@@ -143,7 +143,8 @@ def main() -> None:
         psp = tok.encode_spread(train)[-model.c.ctx:] if model.spread is not None else None
         t = time.time()
         g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
-                     seed=args.seed, mask="full", prompt_spread=psp)
+                     seed=args.seed, mask="full", prompt_spread=psp,
+                     history_ts=train["ts_ns"].to_numpy())
         res["generation"] = {"steps": g.steps, "seconds": g.seconds,
                              "steps_per_s": g.steps / g.seconds, "wall": time.time() - t}
         for sim, p in zip(g.sims, paths, strict=True):

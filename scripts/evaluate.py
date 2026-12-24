@@ -132,7 +132,7 @@ def main() -> None:
         t = time.time()
         g = generate(model, tok, prompt, book, start_ts, end - start_ts, args.streams,
                      seed=args.seed, temperature=args.temperature, mask=mode,
-                     prompt_spread=prompt_sp)
+                     prompt_spread=prompt_sp, history_ts=train["ts_ns"].to_numpy())
         print(f"{name}: {g.steps:,} steps x {args.streams} streams in {g.seconds:.0f}s",
               flush=True)
         rows[name], sims_stats[name], pooled[name], acfs[name] = [], [], [], []

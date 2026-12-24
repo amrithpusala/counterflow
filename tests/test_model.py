@@ -9,7 +9,14 @@ from synth import random_stream
 from counterflow.book import book_at, replay
 from counterflow.generate import generate
 from counterflow.model import EventGPT, ModelConfig, conditional_masks, config_for, field_mask
-from counterflow.tokenizer import LAYOUTS, N_SPREAD, Tokenizer, Touch
+from counterflow.tokenizer import (
+    LAYOUTS,
+    N_ACTIVITY,
+    N_SPREAD,
+    Tokenizer,
+    Touch,
+    activity_per_event,
+)
 
 
 def test_phase1_size_is_2_to_5m_params() -> None:
@@ -182,3 +189,57 @@ def test_spread_feature_at_generation_matches_replay(monkeypatch: pytest.MonkeyP
         want = tok.encode_spread(replay(sim.events()).frame)[:: tok.tokens_per_event]
         got = np.asarray(fed[id(sim)][: len(want)])
         assert len(want) > 200 and (got == want).all()
+
+
+def test_activity_feature_starts_as_identity() -> None:
+    torch.manual_seed(0)
+    c = ModelConfig(ctx=60, d_model=64, n_layers=2, n_heads=2, d_ff=128, n_spread=12)
+    base = EventGPT(c).eval()
+    m = EventGPT(ModelConfig(**(c.to_dict() | {"n_activity": N_ACTIVITY}))).eval()
+    missing, _ = m.load_state_dict(base.state_dict(), strict=False)
+    assert missing == ["activity.weight"]
+    x = torch.randint(2, 864, (2, 30))
+    sp = torch.randint(0, 12, (2, 30))
+    ac = torch.randint(0, N_ACTIVITY, (2, 30))
+    assert torch.allclose(base(x, spread=sp), m(x, spread=sp, activity=ac), atol=1e-6)
+
+
+def test_activity_feature_at_generation_matches_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The activity bucket fed for each generated event equals what training computes from
+    the real history followed by the replayed stream (activity_per_event)."""
+    import counterflow.generate as G
+    import counterflow.tokenizer as T
+
+    monkeypatch.setattr(T, "ACTIVITY_MSGS", 20)  # short window, so it slides in the test
+    fed: list[list[int]] = []
+
+    class Recording(T.Activity):
+        def __init__(self, ts: np.ndarray) -> None:
+            super().__init__(ts)
+            self.log: list[int] = []
+            fed.append(self.log)
+
+        def push(self, new_message: bool) -> int:
+            v = super().push(new_message)
+            self.log.append(v)
+            return v
+
+    monkeypatch.setattr(G, "Activity", Recording)
+    ev = random_stream(n_msgs=300, seed=9)
+    f = replay(ev).frame
+    tok = Tokenizer.fit(f, "touch_dt")
+    torch.manual_seed(0)
+    m = EventGPT(config_for(tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2, d_ff=64,
+                            n_activity=N_ACTIVITY))
+    torch.nn.init.normal_(m.activity.weight)  # type: ignore[union-attr]
+    start = int(f["ts_ns"][-1])
+    hist = f["ts_ns"].to_numpy()
+    g = generate(m, tok, tok.encode(f)[-m.c.ctx :], book_at(ev, start + 1), start,
+                 horizon_ns=10**15, n_streams=2, seed=1, max_tokens=5 * 800, mask="full",
+                 history_ts=hist)
+    for sim, got in zip(g.sims, fed, strict=True):
+        assert sim.stats.invalid() == 0
+        ts = replay(sim.events()).frame["ts_ns"].to_numpy()
+        want = activity_per_event(np.concatenate([hist, ts]))[len(hist) :]
+        assert len(want) > 200 and len(set(want.tolist())) > 1
+        assert (np.asarray(got[: len(want)]) == want).all()

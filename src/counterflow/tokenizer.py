@@ -47,6 +47,55 @@ def spread_bucket(ticks: np.ndarray) -> np.ndarray:
     """Bucket of a reference spread in ticks: 0 for <= 1, then ceil(log2), capped."""
     t = np.maximum(np.asarray(ticks, dtype=np.int64), 1)
     return np.minimum(np.ceil(np.log2(t)).astype(np.int64), N_SPREAD - 1)
+
+
+N_ACTIVITY = 32  # activity-feature buckets: round(4 log2(mean events per message)), capped
+ACTIVITY_MSGS = 500  # the trailing mean covers this many completed messages (~25 s)
+
+
+def activity_bucket(mean: np.ndarray | float) -> np.ndarray:
+    """Bucket of a trailing mean message size: round(4 log2(mean)), in [0, N_ACTIVITY)."""
+    m = np.maximum(np.asarray(mean, dtype=np.float64), 1.0)
+    return np.minimum(np.round(4 * np.log2(m)).astype(np.int64), N_ACTIVITY - 1)
+
+
+def message_ids(ts: np.ndarray) -> np.ndarray:
+    """Message index of each event: a new message starts wherever the timestamp changes
+    (the dt token is not dt0), exactly as the dt field encodes it."""
+    return np.concatenate([[0], np.cumsum(np.diff(ts) != 0)]).astype(np.int64)
+
+
+def activity_per_event(ts: np.ndarray) -> np.ndarray:
+    """Activity bucket of each event: the mean size of the ACTIVITY_MSGS messages completed
+    before the event's own message (bucket 0 before the first one completes)."""
+    msg = message_ids(ts)
+    sizes = np.bincount(msg).astype(np.float64)
+    c = np.concatenate([[0.0], np.cumsum(sizes)])
+    j = np.arange(len(sizes))
+    lo = np.maximum(j - ACTIVITY_MSGS, 0)
+    mean = (c[j] - c[lo]) / np.maximum(j - lo, 1)
+    return activity_bucket(mean)[msg]
+
+
+class Activity:
+    """The activity feature online, one event at a time, for generation. Seeded with the
+    real history before the prompt ends; `push` gives the bucket of each new event."""
+
+    def __init__(self, ts: np.ndarray) -> None:
+        sizes = np.bincount(message_ids(ts)) if len(ts) else np.zeros(1, np.int64)
+        self.done = [int(v) for v in sizes[:-1][-ACTIVITY_MSGS:]]
+        self.total = sum(self.done)
+        self.cur = int(sizes[-1])
+
+    def push(self, new_message: bool) -> int:
+        if new_message:
+            self.done.append(self.cur)
+            self.total += self.cur
+            if len(self.done) > ACTIVITY_MSGS:
+                self.total -= self.done.pop(0)
+            self.cur = 0
+        self.cur += 1
+        return int(activity_bucket(self.total / max(len(self.done), 1)))
 RESERVOIR = 512
 
 PAD, BOS = 0, 1
@@ -433,6 +482,11 @@ class Tokenizer:
         generation as soon as the event's dt is sampled (dt-first layouts only)."""
         b = spread_bucket(frame["spread"].to_numpy() // self.tick)
         return np.repeat(b, self.tokens_per_event)
+
+    def encode_activity(self, frame: pl.DataFrame) -> np.ndarray:
+        """Per-token model input aligned with `encode`: the activity bucket of each event
+        (`activity_per_event`), repeated over its tokens. Known once dt is sampled."""
+        return np.repeat(activity_per_event(frame["ts_ns"].to_numpy()), self.tokens_per_event)
 
     def sample(self, fld: str, b: int, rng: np.random.Generator) -> int:
         """A value inside bin `b` of field `fld` ("far", "size", "dt") from the train reservoir."""
