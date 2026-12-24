@@ -28,11 +28,18 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
 - **Phase 1 numbers are not fixed by this work.** The gate protects what is committed, which
   includes the bad Phase 1 model rows; it stops them getting worse, not the model good.
 
+- **2026-12-24, the activity feature stays.** A trailing 500-message mean of events per
+  message, as a 32-bucket input. It barely changes the dt loss, but E is the best model on
+  validation (9.54 against D's 9.65) and on the generated spread, so later runs build on it.
+  Generation needs `history_ts` (the real events before the prompt) to seed it.
+
 ## ROADMAP (remaining, in order)
 
-1. Fix the events-per-message excess: generated messages carry about 3x the real events,
-   at the right message rate (`reports/spread`). Candidate: a position-in-message input,
-   warm-started like the spread feature. Then run the 3-window eval of the best model.
+1. Close the generated spread. The events-per-message excess follows from it
+   (`reports/spread`, 2026-12-24): the generated book starts 92-98% of its messages at a
+   wide spread against 1.5% real. Best model is E (`phase2/e_activity`, 9.54 bits/event,
+   spread p50 24-30 ticks). Next: find why gaps don't close (E adds inside the gap 7x and
+   deletes at the touch 9x as often as real). Then run the 3-window eval of the best model.
 2. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
    daemon was not running when the image was written.
 3. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit
