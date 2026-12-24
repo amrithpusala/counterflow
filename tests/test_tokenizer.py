@@ -187,3 +187,12 @@ def test_simulator_reproduces_real_tokens(layout: str, sparse: bool) -> None:
     assert got.height == want.height
     assert got["best_bid"].to_list() == want["best_bid"].to_list()
     assert got["best_ask"].to_list() == want["best_ask"].to_list()
+
+
+def test_activity_per_event_by_hand() -> None:
+    from counterflow.tokenizer import activity_per_event
+
+    # messages of 3, 1 and 2 events: none done yet -> 0; mean 3 -> round(4 log2 3) = 6;
+    # mean of 3 and 1 = 2 -> 4
+    got = activity_per_event(np.array([0, 0, 0, 5, 9, 9]))
+    assert got.tolist() == [0, 0, 0, 6, 4, 4]

@@ -32,6 +32,7 @@ class ModelConfig:
     d_ff: int = 1024
     dropout: float = 0.1
     n_spread: int = 0  # > 0: add an embedding of the reference spread bucket to every token
+    n_activity: int = 0  # > 0: same for the trailing events-per-message bucket
 
     def to_dict(self) -> dict[str, int | float]:
         return asdict(self)
@@ -112,9 +113,11 @@ class EventGPT(nn.Module):
         self.head = nn.Linear(c.d_model, c.vocab_size, bias=False)
         self.head.weight = self.tok.weight  # tied
         self.spread = nn.Embedding(c.n_spread, c.d_model) if c.n_spread else None
+        self.activity = nn.Embedding(c.n_activity, c.d_model) if c.n_activity else None
         self.apply(self._init)
-        if self.spread is not None:  # zero: a warm start is the same function at step 0
-            nn.init.zeros_(self.spread.weight)
+        for e in (self.spread, self.activity):  # zero: a warm start is the same function
+            if e is not None:
+                nn.init.zeros_(e.weight)
         for b in self.blocks:  # GPT-2 style scaled init of residual projections
             assert isinstance(b, Block)
             nn.init.normal_(b.proj.weight, std=0.02 / math.sqrt(2 * c.n_layers))
@@ -136,15 +139,20 @@ class EventGPT(nn.Module):
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def forward(self, idx: Tensor, field0: int = 0, spread: Tensor | None = None) -> Tensor:
-        """idx: (B, T) tokens whose first token is field `field0`; spread: (B, T) buckets when
-        the model has the spread feature. Returns logits (B, T, V)."""
+    def _features(self, x: Tensor, spread: Tensor | None, activity: Tensor | None) -> Tensor:
+        for e, v, name in ((self.spread, spread, "spread"), (self.activity, activity, "activity")):
+            if e is not None:
+                assert v is not None, f"this model needs the {name} feature"
+                x = x + (e(v) if v.dim() == 2 else e(v)[:, None])
+        return x
+
+    def forward(self, idx: Tensor, field0: int = 0, spread: Tensor | None = None,
+                activity: Tensor | None = None) -> Tensor:
+        """idx: (B, T) tokens whose first token is field `field0`; spread, activity: (B, T)
+        buckets when the model has those features. Returns logits (B, T, V)."""
         t = idx.shape[1]
         fields = (torch.arange(t, device=idx.device) + field0) % self.c.tokens_per_event
-        x = self.tok(idx) + self.field(fields)
-        if self.spread is not None:
-            assert spread is not None, "this model needs the spread feature"
-            x = x + self.spread(spread)
+        x = self._features(self.tok(idx) + self.field(fields), spread, activity)
         cos, sin = self.cos[:t], self.sin[:t]  # type: ignore[index]
         for b in self.blocks:
             x = b(x, cos, sin)
@@ -152,13 +160,10 @@ class EventGPT(nn.Module):
 
     @torch.no_grad()
     def step(self, tok: Tensor, field: int, caches: list[dict[str, Any]],
-             spread: Tensor | None = None) -> Tensor:
-        """Feed one token per stream (B,) (and its spread bucket (B,)), return next-token
+             spread: Tensor | None = None, activity: Tensor | None = None) -> Tensor:
+        """Feed one token per stream (B,) (and its feature buckets (B,)), return next-token
         logits (B, V)."""
-        x = self.tok(tok)[:, None] + self.field.weight[field]
-        if self.spread is not None:
-            assert spread is not None, "this model needs the spread feature"
-            x = x + self.spread(spread)[:, None]
+        x = self._features(self.tok(tok)[:, None] + self.field.weight[field], spread, activity)
         pos = caches[0].get("n", 0)  # absolute position of this token
         ang = pos * self.inv_freq[None, :]  # float64: exact for positions in the millions
         cos = torch.from_numpy(np.cos(ang)).float().to(x.device)

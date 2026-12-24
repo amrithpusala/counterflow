@@ -16,6 +16,7 @@ import pickle
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import wandb
@@ -24,7 +25,14 @@ from counterflow.data import load_events, split_by_minutes
 from counterflow.hawkes import HawkesBaseline
 from counterflow.masks import EventMasks, allowed_matrix, event_masks
 from counterflow.model import EventGPT, config_for
-from counterflow.tokenizer import LAYOUTS, N_SPREAD, Layout, Tokenizer
+from counterflow.tokenizer import (
+    LAYOUTS,
+    N_ACTIVITY,
+    N_SPREAD,
+    Layout,
+    Tokenizer,
+    activity_per_event,
+)
 
 PARTS = {"train": (0, 24), "fit": (0, 22), "val": (22, 24), "test": (24, 30)}
 
@@ -37,7 +45,7 @@ def batches(tokens: torch.Tensor, ctx: int, bsz: int, tpe: int,
 
 
 def windows(x: torch.Tensor | None, starts: torch.Tensor, ctx: int) -> torch.Tensor | None:
-    """Per-token inputs (the spread feature) aligned with the input tokens of a batch."""
+    """Per-token inputs (spread or activity feature) aligned with the input tokens of a batch."""
     if x is None:
         return None
     return torch.stack([x[s : s + ctx] for s in starts.tolist()])
@@ -61,7 +69,8 @@ def loss_fn(logits: torch.Tensor, tgt: torch.Tensor, starts: torch.Tensor,
 @torch.no_grad()
 def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
              dev: torch.device, em: EventMasks | None = None,
-             lay: Layout | None = None, spread: torch.Tensor | None = None) -> dict:
+             lay: Layout | None = None, spread: torch.Tensor | None = None,
+             activity: torch.Tensor | None = None) -> dict:
     """Mean loss (nats/token) over non-overlapping windows, overall and per field, plus bits
     per event (the sum of per-field losses / ln 2), which is comparable across layouts."""
     ctx = model.c.ctx
@@ -75,8 +84,10 @@ def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
     hit = torch.zeros(tpe)
     for i in range(0, n, 32):
         b = win[i : i + 32].to(dev)
-        sp = windows(spread, torch.arange(i, min(i + 32, n)) * ctx, ctx)
-        logits = model(b[:, :-1], spread=None if sp is None else sp.to(dev))
+        st = torch.arange(i, min(i + 32, n)) * ctx
+        sp, ac = windows(spread, st, ctx), windows(activity, st, ctx)
+        logits = model(b[:, :-1], spread=None if sp is None else sp.to(dev),
+                       activity=None if ac is None else ac.to(dev))
         tgt = b[:, 1:]
         plain = F.cross_entropy(logits.flatten(0, 1), tgt.flatten(), reduction="none")
         if em is not None and lay is not None:
@@ -128,6 +139,8 @@ def main() -> None:
                          "scored only over levels that exist in the real book")
     ap.add_argument("--spread-feature", action="store_true",
                     help="give the model the reference spread bucket of every event")
+    ap.add_argument("--activity-feature", action="store_true",
+                    help="give the model the trailing events-per-message bucket of every event")
     ap.add_argument("--init", type=Path, default=None,
                     help="warm start from this run's model.pt (new embeddings start at 0) "
                          "and reuse its tokenizer, Hawkes fit and masks")
@@ -166,6 +179,14 @@ def main() -> None:
         assert lay.dt_pos == 0, "the spread feature needs a dt-first layout"
         fit_sp = torch.from_numpy(tok.encode_spread(split.frame("fit")))
         val_sp = torch.from_numpy(tok.encode_spread(vf))
+    fit_ac = val_ac = None
+    if args.activity_feature:  # over fit + val, so val's first messages have their history
+        assert lay.dt_pos == 0, "the activity feature needs a dt-first layout"
+        ts = np.concatenate([split.frame("fit")["ts_ns"].to_numpy(), vf["ts_ns"].to_numpy()])
+        a = np.repeat(activity_per_event(ts), lay.tokens_per_event)
+        fit_ac = torch.from_numpy(a[: len(fit_tok)])
+        val_ac = torch.from_numpy(a[len(fit_tok) :])
+        assert len(val_ac) == len(val_tok)
     counts = {k: split.frame(k).height for k in args.parts}
     fit_em = val_em = None
     if args.mask_loss != "none":
@@ -195,12 +216,14 @@ def main() -> None:
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     cfg = config_for(lay, d_model=args.d_model, n_layers=args.layers, n_heads=args.heads,
                      d_ff=4 * args.d_model, ctx=args.ctx_events * lay.tokens_per_event,
-                     n_spread=N_SPREAD if args.spread_feature else 0)
+                     n_spread=N_SPREAD if args.spread_feature else 0,
+                     n_activity=N_ACTIVITY if args.activity_feature else 0)
     model = EventGPT(cfg)
     if args.init:
         ck = torch.load(args.init / "model.pt", map_location="cpu")
         missing, unexpected = model.load_state_dict(ck["state"], strict=False)
-        assert not unexpected and all(k.startswith("spread.") for k in missing), missing
+        assert not unexpected and all(k.startswith(("spread.", "activity.")) for k in missing), (
+            missing)
         print(f"warm start from {args.init} (step {ck['step']}), new: {missing}")
     model = model.to(dev)
     print(f"model: {model.n_params():,} params on {dev}")
@@ -222,7 +245,7 @@ def main() -> None:
     t0 = time.time()
     for step in range(args.steps + 1):
         if step % args.eval_every == 0 or step == args.steps:
-            ev = evaluate(model, val_tok, lay.fields, dev, val_em, lay, val_sp)
+            ev = evaluate(model, val_tok, lay.fields, dev, val_em, lay, val_sp, val_ac)
             ev["step"] = step
             ev["elapsed_s"] = time.time() - t0
             history.append(ev)
@@ -244,8 +267,9 @@ def main() -> None:
             g["lr"] = lr_at(step)
         b, starts = batches(fit_tok, cfg.ctx, args.batch, lay.tokens_per_event, gen)
         b = b.to(dev)
-        sp = windows(fit_sp, starts, cfg.ctx)
-        logits = model(b[:, :-1], spread=None if sp is None else sp.to(dev))
+        sp, ac = windows(fit_sp, starts, cfg.ctx), windows(fit_ac, starts, cfg.ctx)
+        logits = model(b[:, :-1], spread=None if sp is None else sp.to(dev),
+                       activity=None if ac is None else ac.to(dev))
         loss = loss_fn(logits, b[:, 1:], starts, fit_em, lay)
         opt.zero_grad(set_to_none=True)
         loss.backward()
