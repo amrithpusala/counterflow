@@ -1,6 +1,6 @@
 # Spread diagnosis and the spread feature (2026-12-23)
 
-**Result:** the spread feature makes the generated spread 6–12× narrower, but it is still about 50–90 ticks against a real 1 tick. The bigger fault is now clear: generated messages carry about 3× too many events.
+**Result:** the spread feature makes the generated spread 6–12× narrower, but it is still about 50–90 ticks against a real 1 tick. Generated messages also carry about 3× too many events. The 2026-12-24 section below shows that this follows from the wide spread, not a separate fault.
 
 Reproduce with `scripts/diagnose_spread.py`: 60 s from the start of held-out minute 390, 2 streams, full book mask.
 
@@ -39,6 +39,33 @@ Reproduce with `scripts/diagnose_spread.py`: 60 s from the start of held-out min
 - **Per window:** at C's eval event rate, a 6-minute window takes about 31 min instead of 56.
 - **Model step alone:** at 8 streams it runs 5× faster (75 → 376 steps/s).
 
+## Events per message (2026-12-24)
+**Result:** the excess comes from the wide spread. Two explanations were tested and ruled out, and the activity feature built for the second one helps only a little.
+
+Reproduce with `scripts/diagnose_msglen.py --run <run> --diag <diagnose_spread output>` (`msglen_e_activity.json`). The exact-recompute row is `--run d_spread --exact-seconds 15`.
+
+- **The 3× was partly my benchmark.** Real events per message fall over the recording, per 30 min: 34, 28, 25, 25, 23, 22, 23, 27, 22, 21, 17, 17, 15, 15, 14, 13. The held-out window averages 14.3, and its first minute 10.0, which is the minute I compared against. Against the full 30-min window the excess is about 1.8–2.4×.
+- **Ruled out: the model can't count events within a message** (the "position in message" idea). Teacher-forced on real data, its P(same message) matches the real rate at every position, e.g. 0.85 against 0.83 after 1 event and 0.93 against 0.94 after 16–31 (E, end of train).
+- **Ruled out: the sliding KV cache.** Exact recompute (a full forward over the last 850 tokens at every step) still gives 26.5 and 31.6 events per message over 15 s, against 20.2 and 36.2 with the cache and 8.2 real.
+- **Ruled out: the model can't see the slow regime.** Model E adds an input for it: the trailing mean size of the last 500 messages, 32 buckets, warm-started from D (2,000 steps, 59 min).
+  - Validation improves to 9.54 bits/event (unmasked 12.75), but the dt loss barely moves (0.284 → 0.283).
+  - On the real held-out minute, D and E are already calibrated without it: implied 10.5 and 10.6 events per message, against 10.0 real.
+- **What it is:** the generated book spends most of its time with a wide spread, and real messages that start at a wide spread are long too (refills).
+
+| messages starting at spread (ticks) | 1 | 2–19 | 20–99 | ≥ 100 |
+|---|---|---|---|---|
+| real, 30 min: share / mean events | 0.98 / 14.3 | 0.00 / 29.9 | 0.01 / 43.9 | 0.00 / 83.1 |
+| D, stream 0 | 0.02 / 27.9 | 0.10 / 30.7 | 0.43 / 26.2 | 0.45 / 42.1 |
+| E, stream 0 | 0.08 / 18.1 | 0.38 / 23.2 | 0.36 / 26.9 | 0.18 / 38.2 |
+
+| 60 s, minute 390 | events/s | events/message | spread p50 / p90 (ticks) | DELs at touch/s | ADDs inside spread/s |
+|---|---|---|---|---|---|
+| real | 183 | 10.0 | 1 / 1 | 0.7 | 2.3 |
+| D, stream 0 / 1 | 658 / 517 | 33.9 / 26.9 | 93 / 654, 52 / 251 | 8.1 / 5.0 | 20.0 / 11.5 |
+| E, stream 0 / 1 | 517 / 566 | 26.8 / 29.6 | 24 / 166, 30 / 170 | 6.8 / 5.9 | 16.1 / 15.1 |
+
+- **E against D:** the spread is about half as wide and messages a little shorter, but both are still far from real. E keeps the activity input because it is the best model on validation and on the spread.
+- **Still open:** the generated book rarely gets back to a 1-tick spread. It adds inside the gap 7× as often as real and deletes at the touch about 9× as often.
+
 ## Not done
-- **3-window eval of D:** not run. At 3× the real event rate it costs about 2 h and would mainly measure the message-length fault.
-- **Next:** fix events per message first. Candidate: a "position in message" input, like the spread feature.
+- **3-window eval:** not run for D or E. At 3× the real event rate it costs about 2 h and would mainly measure the spread fault.
