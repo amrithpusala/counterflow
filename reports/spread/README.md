@@ -67,5 +67,29 @@ Reproduce with `scripts/diagnose_msglen.py --run <run> --diag <diagnose_spread o
 - **E against D:** the spread is about half as wide and messages a little shorter, but both are still far from real. E keeps the activity input because it is the best model on validation and on the spread.
 - **Still open:** the generated book rarely gets back to a 1-tick spread. It adds inside the gap 7× as often as real and deletes at the touch about 9× as often.
 
+## Why gaps don't close (2026-12-25)
+**Result:** real traders close a wide gap by joining one tick from the opposite best. The model almost never does, because its encoding measures inside-gap prices from its own best.
+
+Reproduce with `scripts/diagnose_gaps.py --diag <diagnose_spread output>` (`gaps_e_activity.json`). Positions are measured against the live book just before each event.
+
+| ADDs inside the spread | real, 60 s | real, 30 min | E, stream 0 / 1 |
+|---|---|---|---|
+| count | 37 | 2,255 | 492 / 460 |
+| distance across the gap, p50 (1 = opposite best) | 0.99 | 0.99 | 0.38 / 0.40 |
+| exactly 1 tick from the opposite best | 81% | 74% | 1.4% / 0.7% |
+| placed in a gap over 65 ticks | 81% | 72% | 74% / 72% |
+| deleted again within 1 s | 38% | 48% | 85% / 83% |
+
+| other measures | real, 60 s | real, 30 min | E, stream 0 / 1 |
+|---|---|---|---|
+| DELs at the touch: age of the level, p50 | 7.4 s | 4.9 s | 0.31 s / 0.32 s |
+| messages ending with a wide spread | 0.5% | 1.5% | 92% / 98% |
+| wide spell, p50 / p90 (messages) | 1 / 1 | 1 / 3 | 115 / 246, 287 / 396 |
+
+- **Real:** almost every inside ADD lands at the far end of the gap, one tick from the opposite best, so the spread goes back to 1 tick within the message.
+- **E:** its inside ADDs land partway across. Most are deleted again within a second, and a DEL at the touch mostly removes a level well under a second old. The model adds and deletes inside the gap without closing it.
+- **Cause:** the touch layout writes an inside price as ticks from the event's own best, exactly only up to 64 ticks. Most real inside ADDs fall in gaps over 65 ticks, so "one tick from the opposite best" maps to a different token for every gap width. The spread input is a log2 bucket, too coarse to pick the exact one.
+- **Fix to try:** encode inside-spread prices as ticks from the opposite best. "One tick from the opposite best" then becomes a single token whatever the gap.
+
 ## Not done
 - **3-window eval:** not run for D or E. At 3× the real event rate it costs about 2 h and would mainly measure the spread fault.
