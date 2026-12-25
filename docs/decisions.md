@@ -36,16 +36,21 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
 ## ROADMAP (remaining, in order)
 
 1. Close the generated spread. The events-per-message excess follows from it
-   (`reports/spread`, 2026-12-24): the generated book starts 92-98% of its messages at a
-   wide spread against 1.5% real. Best model is E (`phase2/e_activity`, 9.54 bits/event,
-   spread p50 24-30 ticks). Next: find why gaps don't close (E adds inside the gap 7x and
-   deletes at the touch 9x as often as real). Then run the 3-window eval of the best model.
-2. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
+   (`reports/spread`, 2026-12-24). Real inside-spread ADDs land 1 tick from the opposite
+   best 74% of the time; E's do about 1% of the time (2026-12-25). Next: encode
+   inside-spread prices as ticks from the opposite best, warm-start from E
+   (`phase2/e_activity`), rerun the 60 s diagnostics, then run the 3-window eval of the
+   best model.
+2. Data loader: read `.seg.zst` segments directly, with the same magic, version and CRC
+   checks, and take several data directories (`--data a b ...`). Segments are merged by
+   exchange time, overlaps deduplicated, and the book resets at each gap or recording
+   start, so training can use the Azure data synced to `~/tickvault-data/`, read-only.
+3. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
    daemon was not running when the image was written.
-3. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit
+4. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit
    `reports/impact-phase2/`, and add it to the fidelity baseline if it carries metrics.
    `rollout.py` must feed the spread feature before it can serve a model that has one.
-4. Hawkes baseline through the same impact harness (a `PairedSimulator` for it), for the
+5. Hawkes baseline through the same impact harness (a `PairedSimulator` for it), for the
    model-vs-baseline comparison.
-5. API hardening before any public URL: auth, request-size limits, rate limiting.
-6. Deploy on Modal (`docs/deploy-modal.md`). Creates a cloud resource: needs the owner.
+6. API hardening before any public URL: auth, request-size limits, rate limiting.
+7. Deploy on Modal (`docs/deploy-modal.md`). Creates a cloud resource: needs the owner.
