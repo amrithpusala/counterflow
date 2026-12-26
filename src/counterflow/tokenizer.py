@@ -337,9 +337,15 @@ class Touch(Layout):
 
         return {2: (needs_fine, [(self.null_fine, self.size0), (self.fine0, self.null_fine)])}
 
+    def remap(self, d: np.ndarray, bb: np.ndarray | int, ba: np.ndarray | int,
+              tick: int) -> np.ndarray:
+        """Touch offset -> encoded offset, and back (an involution). Identity here."""
+        return d
+
     def offsets(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
         bb, ba = _ref_book(frame)
-        return touch_offset(frame["price"].to_numpy(), frame["side"].to_numpy(), bb, ba, tick)
+        d = touch_offset(frame["price"].to_numpy(), frame["side"].to_numpy(), bb, ba, tick)
+        return self.remap(d, bb, ba, tick)
 
     def far_magnitudes(self, frame: pl.DataFrame, tick: int) -> np.ndarray:
         d = np.abs(self.offsets(frame, tick))
@@ -353,11 +359,13 @@ class Touch(Layout):
 
     def price_offsets(self, price: np.ndarray, side: int, bb: int, ba: int,
                       tick: int) -> np.ndarray:
-        return (bb - price) // tick if side == BID else (price - ba) // tick
+        d = (bb - price) // tick if side == BID else (price - ba) // tick
+        return self.remap(d, bb, ba, tick)
 
     def price_of(self, offsets: np.ndarray, side: int, bb: int, ba: int,
                  tick: int) -> np.ndarray:
-        return bb - offsets * tick if side == BID else ba + offsets * tick
+        d = self.remap(offsets, bb, ba, tick)
+        return bb - d * tick if side == BID else ba + d * tick
 
     def kind_tokens(self, etype: int, side: int) -> list[tuple[int, int]]:
         return [(0, self.kind0 + 2 * etype + side)]
@@ -395,6 +403,7 @@ class Touch(Layout):
             idx = t_level - self.far0
             sign = -1 if idx >= N_FAR else 1
             d = sign * sample_far(idx % N_FAR, sign)
+        d = int(self.remap(np.asarray(d, dtype=np.int64), bb, ba, tick))
         return etype, side, price_from_touch_offset(d, side, bb, ba, tick)
 
 
@@ -424,7 +433,24 @@ class TouchDt(Touch):
         return [(1, self.kind0 + 2 * etype + side)]
 
 
-LAYOUTS: dict[str, Layout] = {"mid_block": MidBlock(), "touch": Touch(), "touch_dt": TouchDt()}
+class TouchOpp(TouchDt):
+    """touch_dt with inside-spread offsets counted from the *opposite* best. With a reference
+    spread of S ticks, an inside offset d in [-(S-1), -1] is encoded as -(S + d): -1 is one
+    tick from the opposite best, the price that closes a gap, whatever the gap's width.
+    Offsets at or through the opposite best (d <= -S) and all others are unchanged, so the
+    map is an involution and stays lossless. The reflection is capped at EXACT_MAX ticks."""
+
+    name = "touch_opp"
+
+    def remap(self, d: np.ndarray, bb: np.ndarray | int, ba: np.ndarray | int,
+              tick: int) -> np.ndarray:
+        s = np.minimum((np.asarray(ba) - np.asarray(bb)) // tick, EXACT_MAX)
+        inside = (d < 0) & (d > -s)
+        return np.where(inside, -(s + d), d)
+
+
+LAYOUTS: dict[str, Layout] = {"mid_block": MidBlock(), "touch": Touch(), "touch_dt": TouchDt(),
+                              "touch_opp": TouchOpp()}
 
 
 class Tokenizer:

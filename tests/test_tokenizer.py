@@ -196,3 +196,34 @@ def test_activity_per_event_by_hand() -> None:
     # mean of 3 and 1 = 2 -> 4
     got = activity_per_event(np.array([0, 0, 0, 5, 9, 9]))
     assert got.tolist() == [0, 0, 0, 6, 4, 4]
+
+
+def test_touch_opp_counts_inside_offsets_from_the_opposite_best() -> None:
+    from counterflow.book import ASK, BID
+    from counterflow.tokenizer import LAYOUTS
+
+    lay, dt = LAYOUTS["touch_opp"], LAYOUTS["touch_dt"]
+    tick = 100
+    d = np.arange(-300, 300, dtype=np.int64)
+    for s in (1, 2, 5, 64, 65, 120, 400):
+        bb, ba = 10_000_000, 10_000_000 + s * tick
+        e = lay.remap(d, bb, ba, tick)  # type: ignore[attr-defined]
+        assert (lay.remap(e, bb, ba, tick) == d).all()  # type: ignore[attr-defined]
+        assert len(np.unique(e)) == len(d)
+        for side in (BID, ASK):
+            close = np.array([ba - tick if side == BID else bb + tick])  # closes the gap
+            if s > 1:
+                assert lay.price_offsets(close, side, bb, ba, tick).tolist() == [-1]
+            assert (lay.price_of(lay.price_offsets(close, side, bb, ba, tick), side, bb, ba,
+                                 tick) == close).all()
+            out = np.array([bb - 3 * tick if side == BID else ba + 3 * tick])  # deeper
+            assert (lay.price_offsets(out, side, bb, ba, tick)
+                    == dt.price_offsets(out, side, bb, ba, tick)).all()
+
+
+def test_touch_opp_changes_inside_tokens_of_the_synthetic_stream() -> None:
+    """So the layout-parametrized round-trip and mask tests exercise the reflection."""
+    f = replay(random_stream(n_msgs=300, seed=9)).frame
+    a = Tokenizer.fit(f, "touch_dt").encode(f)
+    b = Tokenizer.fit(f, "touch_opp").encode(f)
+    assert (a != b).sum() > 10
