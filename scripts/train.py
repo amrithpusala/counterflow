@@ -127,7 +127,9 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--layout", choices=sorted(LAYOUTS), default="touch_dt")
+    ap.add_argument("--layout", choices=sorted(LAYOUTS), default=None,
+                    help="default: the --init run's layout, else touch_dt. A different layout "
+                         "than --init's keeps its bins but refits Hawkes and the masks")
     ap.add_argument("--d-model", type=int, default=256)
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--heads", type=int, default=4)
@@ -151,14 +153,21 @@ def main() -> None:
     t = time.time()
     split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), args.parts)
     train = split.frame("train")
-    tok = (Tokenizer.load(args.init / "tokenizer.json") if args.init
-           else Tokenizer.fit(train, args.layout, seed=args.seed))
+    relayout = False
+    if args.init:
+        tok = Tokenizer.load(args.init / "tokenizer.json")
+        if args.layout is not None and args.layout != tok.layout.name:  # same bins, new layout
+            tok = Tokenizer(LAYOUTS[args.layout], tok.tick, tok.size_edges, tok.dt_edges,
+                            tok.reservoirs)
+            relayout = True
+    else:
+        tok = Tokenizer.fit(train, args.layout or "touch_dt", seed=args.seed)
     lay = tok.layout
     tok.save(args.out / "tokenizer.json")
     print(f"replay + tokenizer: {time.time() - t:.1f}s, tick={tok.tick}, layout={lay.name}, "
           f"vocab={lay.vocab_size}")
 
-    if args.init:  # same data and tokenizer: the Hawkes fit is unchanged
+    if args.init and not relayout:  # same data and tokenizer: the Hawkes fit is unchanged
         with open(args.init / "hawkes.pkl", "rb") as fr:
             hk_d = pickle.load(fr)
         hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin, lay)
@@ -192,7 +201,7 @@ def main() -> None:
     if args.mask_loss != "none":
         t = time.time()
         ff = split.frame("fit")
-        saved = args.init / "masks_fit.npz" if args.init else None
+        saved = args.init / "masks_fit.npz" if args.init and not relayout else None
         if saved is not None and saved.exists():  # same fit window and tokenizer
             fit_em = EventMasks.load(str(saved))
             assert len(fit_em.row) * lay.tokens_per_event == len(fit_tok), "fit window changed"
