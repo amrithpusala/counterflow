@@ -44,6 +44,12 @@ The grammar is conditional at one position: `level_fine` must be `NULL` after an
 `level`, and one of the 256 fine tokens after a coarse `level` (`Layout.conditional`, applied
 during generation).
 
+## `touch_opp`: inside prices from the opposite best (2026-12-26)
+- **What changes:** `touch_dt` with one remap. With a reference spread of S ticks, an inside offset d in [-(S-1), -1] is encoded as -(S + d). So -1 means one tick from the *opposite* best, the price that closes a gap, at any gap width.
+- **What stays:** all other offsets, including those at or through the opposite best. The remap is its own inverse (capped at 65,535 ticks), so the layout stays lossless.
+- **Why:** real ADDs inside a wide spread land one tick from the opposite best 74% of the time, and mostly in gaps over 65 ticks. There, `touch_dt` needs a different coarse/fine pair for every width (`reports/spread`, "Why gaps don't close").
+- **Ceiling** (`scripts/oracle.py`, run-2026-12-21): top of book identical at 100% of message ends, 0 mask violations, 0 invalid states, the same as `touch_dt`.
+
 ## Canonical event order and the book mask (Phase 2)
 
 **Order inside a message.** `replay` reorders the events of each message (one exchange
