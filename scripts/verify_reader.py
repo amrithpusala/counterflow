@@ -2,6 +2,10 @@
 
 Usage: uv run python scripts/verify_reader.py DATA_DIR [--tv-inspect PATH]
 Exit 1 on any mismatch.
+
+tv-inspect reads only plain .seg files. Each .seg.zst under DATA_DIR is decompressed into a
+temporary directory (never into DATA_DIR) for tv-inspect, and compared with counterflow
+reading the .zst directly.
 """
 
 from __future__ import annotations
@@ -10,9 +14,10 @@ import argparse
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from counterflow.io.segment import inspect
+from counterflow.io.segment import inspect, read_segment_bytes
 
 LINE = re.compile(
     r"^(ok|BAD)\s+(\S+)\s+(events|raw) records=(\d+) (?:events|frames)=(\d+) span_s=([\d.]+)"
@@ -25,13 +30,23 @@ def main() -> int:
     ap.add_argument("data_dir", type=Path)
     ap.add_argument("--tv-inspect", type=Path, default=DEFAULT_TV)
     args = ap.parse_args()
-    proc = subprocess.run([str(args.tv_inspect), str(args.data_dir)], capture_output=True,
-                          text=True, check=False)
+    data_dir = args.data_dir.resolve()
+    with tempfile.TemporaryDirectory(prefix="verify-zst-") as tmp:
+        ours = {}  # tv-inspect path -> the file counterflow reads
+        for z in sorted(data_dir.rglob("*.seg.zst")):
+            plain = Path(tmp, z.relative_to(data_dir).with_suffix(""))
+            plain.parent.mkdir(parents=True, exist_ok=True)
+            plain.write_bytes(read_segment_bytes(z))
+            ours[plain.resolve()] = z
+        targets = [str(data_dir)] + ([tmp] if ours else [])
+        proc = subprocess.run([str(args.tv_inspect), *targets], capture_output=True, text=True,
+                              check=False)
     ref = {}
     for line in proc.stdout.splitlines():
         m = LINE.match(line)
         if m:
-            ref[Path(m[2]).resolve()] = (m[1] == "ok", int(m[4]), int(m[5]), float(m[6]))
+            p = Path(m[2]).resolve()
+            ref[ours.get(p, p)] = (m[1] == "ok", int(m[4]), int(m[5]), float(m[6]))
     total_bytes = re.search(r"bytes=(\d+)", proc.stdout)
     mismatches = 0
     our_bytes = 0
@@ -49,7 +64,7 @@ def main() -> int:
             problems.append(f"span_s {got.span_s:.6f} vs {span:.6f}")
         status = "MATCH" if not problems else "MISMATCH " + "; ".join(problems)
         mismatches += bool(problems)
-        print(f"{status:8s} {path.relative_to(args.data_dir.resolve())} records={got.records}"
+        print(f"{status:8s} {path.relative_to(data_dir)} records={got.records}"
               + (f" events={got.items}" if got.items is not None else ""))
     if total_bytes and int(total_bytes[1]) != our_bytes:
         print(f"MISMATCH total bytes {our_bytes} vs {total_bytes[1]}")

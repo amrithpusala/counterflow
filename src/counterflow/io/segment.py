@@ -9,6 +9,11 @@ libs/tv-core/include/tv/core/codec.hpp (codec v1):
              i64 exchange_ts_ns | i64 recv_ts_ns | i64 price | i64 size
              u8 seq_tag | seq payload (0 none, 1 u32 crc, 2 u64 counter, 3 i64 prev + i64 cur)
 
+A `<HH>.seg.zst` file (TickVault's retention compresses sealed hourly segments whole) is
+decompressed in memory first; a truncated or corrupt compressed file raises SegmentError
+rather than reading as a torn segment, since retention only keeps a .zst that decompresses
+byte-identical to its .seg.
+
 Prices and sizes stay int64 fixed-point mantissas at 1e-8 (tv::kScale); never floats.
 """
 
@@ -22,6 +27,7 @@ from pathlib import Path
 import crc32c
 import numpy as np
 import polars as pl
+import zstandard
 
 MAGIC = b"TVSEG\x00\x00\x01"
 HEADER_SIZE = 16
@@ -70,10 +76,40 @@ class Scan:
     torn: bool = False  # trailing bytes that do not form an intact record
 
 
+ZST_CHUNK = 1 << 20
+
+
+def read_segment_bytes(path: str | Path) -> bytes:
+    """The bytes of a segment file, decompressing `.zst` (one or more zstd frames)."""
+    p = Path(path)
+    if p.suffix != ".zst":
+        return p.read_bytes()
+    out: list[bytes] = []
+    dctx = zstandard.ZstdDecompressor()
+    frames, open_frame = 0, False
+    try:
+        with open(p, "rb") as fh:
+            dobj = dctx.decompressobj()
+            while chunk := fh.read(ZST_CHUNK):
+                while chunk:
+                    out.append(dobj.decompress(chunk))
+                    open_frame = True
+                    chunk = b""
+                    if dobj.eof:  # a frame ended; the rest of the chunk starts the next one
+                        frames, open_frame = frames + 1, False
+                        chunk = dobj.unused_data
+                        dobj = dctx.decompressobj()
+    except zstandard.ZstdError as e:
+        raise SegmentError(f"{p}: corrupt zstd data ({e})") from e
+    if frames == 0 or open_frame:
+        raise SegmentError(f"{p}: truncated zstd data")
+    return b"".join(out)
+
+
 def scan_segment(path: str | Path) -> Scan:
     """Read the header and every intact record. Stops at the first torn/corrupt record."""
     p = Path(path)
-    data = memoryview(p.read_bytes())
+    data = memoryview(read_segment_bytes(p))
     if len(data) < HEADER_SIZE or bytes(data[:8]) != MAGIC:
         raise SegmentError(f"{p}: bad magic")
     kind_byte = data[8]
