@@ -35,12 +35,11 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
 
 ## ROADMAP (remaining, in order)
 
-1. Close the generated spread. The events-per-message excess follows from it
-   (`reports/spread`, 2026-12-24). Real inside-spread ADDs land 1 tick from the opposite
-   best 74% of the time; E's do about 1% of the time (2026-12-25). Next: encode
-   inside-spread prices as ticks from the opposite best, warm-start from E
-   (`phase2/e_activity`), rerun the 60 s diagnostics, then run the 3-window eval of the
-   best model.
+1. Close the generated spread. Done in part: `touch_opp` (model F, `phase2/f_opp`, 2026-12-27)
+   brings the median spread to 1 tick, against E's 24-30. It still holds 1 tick only 52-68% of
+   the time, the touch churns at 6-8x the real rate, and messages that start at a 1-tick spread
+   are still about 2x real length, so message length is now a separate fault (`reports/spread`).
+   Next: the 3-window eval of F, as the baseline for later fixes.
 2. Data loader: read `.seg.zst` segments directly, with the same magic, version and CRC
    checks, and take several data directories (`--data a b ...`). Segments are merged by
    exchange time, overlaps deduplicated, and the book resets at each gap or recording
