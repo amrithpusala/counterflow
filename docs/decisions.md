@@ -40,10 +40,12 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
    the time, the touch churns at 6-8x the real rate, and messages that start at a 1-tick spread
    are still about 2x real length, so message length is now a separate fault (`reports/spread`).
    Next: the 3-window eval of F, as the baseline for later fixes.
-2. Data loader: read `.seg.zst` segments directly, with the same magic, version and CRC
-   checks, and take several data directories (`--data a b ...`). Segments are merged by
-   exchange time, overlaps deduplicated, and the book resets at each gap or recording
-   start, so training can use the Azure data synced to `~/tickvault-data/`, read-only.
+2. Data loader. Done: `.seg.zst` segments are read directly, with the same magic, version and
+   CRC checks; a truncated or corrupt `.zst` raises, and `verify_reader.py` checks `.zst` files
+   against tv-inspect through a temporary decompressed copy. Next: take several data
+   directories (`--data a b ...`), merged by exchange time with overlaps deduplicated, and reset
+   the book at each gap or recording start, so training can use the Azure data synced to
+   `~/tickvault-data/` (read-only).
 3. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
    daemon was not running when the image was written.
 4. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit

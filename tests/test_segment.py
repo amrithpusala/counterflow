@@ -102,3 +102,57 @@ def test_inspect_span_uses_recv_time(tmp_path: Path) -> None:
     line = inspect(p)
     assert line.ok and line.items == 11
     assert line.span_s == pytest.approx(0.010)
+
+
+def _zst_fixture(tmp_path: Path, n: int = 50) -> tuple[Path, Path]:
+    import zstandard
+
+    raw = tmp_path / "07.seg"
+    write_segment(raw, SegmentKind.EVENTS, [ev(i) for i in range(n)])
+    zst = tmp_path / "07.seg.zst"
+    zst.write_bytes(zstandard.ZstdCompressor(level=9).compress(raw.read_bytes()))
+    return raw, zst
+
+
+def test_zst_segment_reads_like_the_raw_segment(tmp_path: Path) -> None:
+    raw, zst = _zst_fixture(tmp_path)
+    assert read_events(zst).equals(read_events(raw))
+    a, b = inspect(raw), inspect(zst)
+    assert (a.ok, a.records, a.items, a.span_s, a.valid_bytes) == (
+        b.ok, b.records, b.items, b.span_s, b.valid_bytes)
+
+
+def test_zst_with_several_frames(tmp_path: Path) -> None:
+    import zstandard
+
+    raw, zst = _zst_fixture(tmp_path)
+    data = raw.read_bytes()
+    c = zstandard.ZstdCompressor()
+    cut = len(data) // 3
+    zst.write_bytes(c.compress(data[:cut]) + c.compress(data[cut:]))
+    assert read_events(zst).equals(read_events(raw))
+
+
+def test_zst_truncated_or_corrupt_fails_loudly(tmp_path: Path) -> None:
+    _, zst = _zst_fixture(tmp_path, n=2000)
+    good = zst.read_bytes()
+    zst.write_bytes(good[: len(good) // 2])
+    with pytest.raises(SegmentError, match="truncated"):
+        read_events(zst)
+    zst.write_bytes(b"")
+    with pytest.raises(SegmentError, match="truncated"):
+        scan_segment(zst)
+    bad = bytearray(good)
+    bad[len(bad) // 2] ^= 0xFF
+    zst.write_bytes(bytes(bad))
+    with pytest.raises(SegmentError):
+        read_events(zst)
+
+
+def test_zst_of_a_non_segment_is_bad_magic(tmp_path: Path) -> None:
+    import zstandard
+
+    p = tmp_path / "x.seg.zst"
+    p.write_bytes(zstandard.ZstdCompressor().compress(b"not a segment at all"))
+    with pytest.raises(SegmentError, match="bad magic"):
+        scan_segment(p)
