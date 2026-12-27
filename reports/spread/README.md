@@ -91,5 +91,29 @@ Reproduce with `scripts/diagnose_gaps.py --diag <diagnose_spread output>` (`gaps
 - **Cause:** the touch layout writes an inside price as ticks from the event's own best, exactly only up to 64 ticks. Most real inside ADDs fall in gaps over 65 ticks, so "one tick from the opposite best" maps to a different token for every gap width. The spread input is a log2 bucket, too coarse to pick the exact one.
 - **Fix to try:** encode inside-spread prices as ticks from the opposite best. "One tick from the opposite best" then becomes a single token whatever the gap.
 
+## Inside prices from the opposite best (model F, 2026-12-27)
+**Result:** the gap now closes most of the time: the median spread is 1 tick, against E's 24–30. Messages are still about 2.5× too long, even those that start at a 1-tick spread, so message length is now a separate fault.
+
+Model F uses the `touch_opp` layout (docs/tokenizer.md): inside-spread prices count from the opposite best, so "one tick from the opposite best" is one token at any gap width. It is warm-started from E (`train.py --init`, which keeps E's bins and refits Hawkes and the masks), with 2,000 steps on the same split. Its tokenizer ceiling on run-2026-12-21 is unchanged: 100.0000% identical top of book over 6,734 message ends, 0 mask violations. Val is 9.43 bits/event (unmasked 12.62), against E's 9.54 (12.75), though the numbers aren't strictly comparable across layouts. Data: `diag_f_opp.json`, `gaps_f_opp.json`, `msglen_f_opp.json`, `train_summary.f_opp.json`.
+
+| 60 s generated from the held-out start | real | E, stream 0 / 1 | F, stream 0 / 1 |
+|---|---|---|---|
+| spread p50 / p90 (ticks) | 1 / 1 | 24 / 166, 30 / 170 | **1 / 82, 1 / 43** |
+| time at a 1-tick spread | 100% | 7% / 2% | **52% / 68%** |
+| inside ADDs exactly 1 tick from the opposite best | 81% (30 min: 74%) | 1.4% / 0.7% | **22% / 21%** |
+| distance across the gap, p50 | 0.99 | 0.38 / 0.40 | 0.64 / 0.67 |
+| inside ADDs deleted again within 1 s | 38% (30 min: 48%) | 85% / 83% | 84% / 73% |
+| messages ending with a wide spread | 0.5% (30 min: 1.5%) | 92% / 98% | 47% / 41% |
+| wide spell, p50 / p90 (messages) | 1 / 1 | 115 / 246, 287 / 396 | 4 / 13, 4 / 14 |
+| DELs at the touch: age of the level, p50 | 7.4 s | 0.31 s / 0.32 s | 0.38 s / 0.43 s |
+| DELs at the touch per s | 0.7 | 6.8 / 5.9 | 5.9 / 4.4 |
+| events per s | 183 | 517 / 566 | 530 / 449 |
+| events per message | 10.0 | 26.8 / 29.6 | 27.6 / 23.6 |
+| events per message, messages starting at a 1-tick spread | 9.8 (30 min: 14.3) | 18.1 / 26.4 | 22.6 / 19.9 |
+
+- **What the layout fixed:** wide spells now last a few messages rather than hundreds, and inside ADDs land much closer to the opposite best.
+- **What it didn't:** a 1-tick spread holds only 52–68% of the time; real data holds it all the time. The model still churns the touch, deleting levels under half a second old at 6–8× the real rate.
+- **Message length:** a narrow spread doesn't shorten messages. Messages that start at a 1-tick spread are 20–23 events long, about 2× real, so the earlier link "long messages come from the wide spread" accounts for only part of the excess.
+
 ## Not done
-- **3-window eval:** not run for D or E. At 3× the real event rate it costs about 2 h and would mainly measure the spread fault.
+- **3-window eval:** not run for D, E or F. At 3× the real event rate it costs about 2 h and would mainly measure the spread fault.
