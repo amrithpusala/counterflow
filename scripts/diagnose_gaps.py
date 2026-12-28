@@ -121,7 +121,8 @@ def analyse(frame: pl.DataFrame, book0: Book, tick: int) -> dict[str, Any]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, required=True)
+    ap.add_argument("--data", type=Path, nargs="+", required=True,
+                    help="one or more data directories, merged in exchange time")
     ap.add_argument("--diag", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=None, help="default: <diag>/gaps.json")
     ap.add_argument("--test-min", type=int, default=390)

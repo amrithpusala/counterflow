@@ -115,7 +115,8 @@ def p_same(model: EventGPT, tok: Tokenizer, frame: pl.DataFrame, act: np.ndarray
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, required=True)
+    ap.add_argument("--data", type=Path, nargs="+", required=True,
+                    help="one or more data directories, merged in exchange time")
     ap.add_argument("--run", type=Path, required=True)
     ap.add_argument("--diag", type=Path, required=True,
                     help="diagnose_spread.py output with stream*.parquet")

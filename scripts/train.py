@@ -118,7 +118,8 @@ def evaluate(model: EventGPT, tokens: torch.Tensor, fields: tuple[str, ...],
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, required=True)
+    ap.add_argument("--data", type=Path, nargs="+", required=True,
+                    help="one or more data directories, merged in exchange time")
     ap.add_argument("--exchange", default="coinbase")
     ap.add_argument("--symbol", default="BTC-USD")
     ap.add_argument("--out", type=Path, default=Path("runs/phase1"))
@@ -247,7 +248,7 @@ def main() -> None:
 
     run = wandb.init(project="counterflow", mode="offline", dir=str(args.out),
                      config={**vars(args), **cfg.to_dict(), "params": model.n_params(),
-                             "events": counts, "data": str(args.data)})
+                             "events": counts, "data": [str(d) for d in args.data]})
     gen = torch.Generator().manual_seed(args.seed)
     best = float("inf")
     history = []
