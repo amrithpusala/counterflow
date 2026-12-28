@@ -39,7 +39,9 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
    brings the median spread to 1 tick, against E's 24-30. It still holds 1 tick only 52-68% of
    the time, the touch churns at 6-8x the real rate, and messages that start at a 1-tick spread
    are still about 2x real length, so message length is now a separate fault (`reports/spread`).
-   Next: the 3-window eval of F, as the baseline for later fixes.
+   3-window eval of F (`reports/phase2-f`, now in the fidelity baseline): spread KS 0.99 ->
+   0.47, but 1 s returns (KS 0.27 -> 0.38) and vol clustering (0.70 -> 0.88) got worse: F's mid
+   moves 2-3x too much and drifts up. Next fix target: the touch churn and the drift.
 2. Data loader. Done: `.seg.zst` segments are read directly, with the same magic, version and
    CRC checks; a truncated or corrupt `.zst` raises, and `verify_reader.py` checks `.zst` files
    against tv-inspect through a temporary decompressed copy. Next: take several data
