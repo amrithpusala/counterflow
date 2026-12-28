@@ -42,12 +42,13 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
    3-window eval of F (`reports/phase2-f`, now in the fidelity baseline): spread KS 0.99 ->
    0.47, but 1 s returns (KS 0.27 -> 0.38) and vol clustering (0.70 -> 0.88) got worse: F's mid
    moves 2-3x too much and drifts up. Next fix target: the touch churn and the drift.
-2. Data loader. Done: `.seg.zst` segments are read directly, with the same magic, version and
-   CRC checks; a truncated or corrupt `.zst` raises, and `verify_reader.py` checks `.zst` files
-   against tv-inspect through a temporary decompressed copy. Next: take several data
-   directories (`--data a b ...`), merged by exchange time with overlaps deduplicated, and reset
-   the book at each gap or recording start, so training can use the Azure data synced to
-   `~/tickvault-data/` (read-only).
+2. Data loader. Done (2026-12-27/28): `.seg.zst` segments are read directly, and `--data` takes
+   several directories, merged by exchange time with overlaps kept once; events after a gap
+   over 60 s are dropped until the next snapshot, and eval parts may not span a gap. Checked
+   read-only on `~/tickvault-data/`: Coinbase BTC-USD 2026-12-25, 24 segments, 0 mismatches
+   with tv-inspect, and an overlapping 2-hour merge returns the stream exactly. Open: the full
+   4 days of Coinbase BTC-USD (994 MB compressed) would hold over 100M events in memory, which
+   may not fit in 16 GB. Untested.
 3. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
    daemon was not running when the image was written.
 4. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit

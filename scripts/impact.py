@@ -38,7 +38,8 @@ PARTS = {"train": (0, 24), "test": (24, 30)}
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, required=True)
+    ap.add_argument("--data", type=Path, nargs="+", required=True,
+                    help="one or more data directories, merged in exchange time")
     ap.add_argument("--exchange", default="coinbase")
     ap.add_argument("--symbol", default="BTC-USD")
     ap.add_argument("--run", type=Path, required=True)
