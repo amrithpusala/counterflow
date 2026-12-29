@@ -1,7 +1,7 @@
 # Counterflow
 
-A GPT-style transformer that generates L2 order book event streams, used as a counterfactual
-market simulator. It trains on books recorded by [TickVault](../tickvault). Standards and goals are in
+A decoder-only transformer trained from scratch that generates L2 order book event streams,
+used as a counterfactual market simulator. It trains on books recorded by [TickVault](../tickvault). Standards and goals are in
 `CLAUDE.md`, the token vocabulary is in `docs/tokenizer.md`, and results are in `reports/`.
 
 ## Setup
