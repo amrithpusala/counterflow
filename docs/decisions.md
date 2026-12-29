@@ -49,8 +49,11 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
    with tv-inspect, and an overlapping 2-hour merge returns the stream exactly. Open: the full
    4 days of Coinbase BTC-USD (994 MB compressed) would hold over 100M events in memory, which
    may not fit in 16 GB. Untested.
-3. Build and smoke-test the Docker image (`docker build`, `docker run` with a tiny run). The
-   daemon was not running when the image was written.
+3. Docker image. Done (2026-12-29): `scripts/docker_smoke.py` builds the image, serves the tests'
+   tiny run from it and calls /healthz, /model and /simulate (with and without an order): all
+   200, 0 invalid states, HEALTHCHECK healthy. Image: 0.46 GB of content, 2.15 GB unpacked. A
+   real Phase 2 run can't be served until `rollout.py` feeds the spread and activity inputs
+   (item 4).
 4. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit
    `reports/impact-phase2/`, and add it to the fidelity baseline if it carries metrics.
    `rollout.py` must feed the spread feature before it can serve a model that has one.
