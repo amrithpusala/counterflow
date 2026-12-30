@@ -194,11 +194,13 @@ def synthetic_simulator(y: float, delta: float, sigma_bp: float, volume: int, *,
 def model_simulator(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: Book,
                     start_ts: int, *, delay_ns: int, after_ns: int, pairs: int,
                     mask: str = "full", temperature: float = 1.0, step_ns: int = 100_000_000,
-                    limit_ticks: int | None = None,
-                    max_tokens: int = 2_000_000) -> PairedSimulator:
+                    limit_ticks: int | None = None, max_tokens: int = 2_000_000,
+                    prompt_spread: np.ndarray | None = None,
+                    history_ts: np.ndarray | None = None) -> PairedSimulator:
     """EventGPT as a PairedSimulator: `pairs` streams from the prompt and book, the order at
     start + delay_ns, measured until after_ns past it. The order is a market order, or with
-    limit_ticks a limit order that many ticks through the opposite best of the start book."""
+    limit_ticks a limit order that many ticks through the opposite best of the start book.
+    prompt_spread and history_ts are the spread and activity inputs (see `rollout`)."""
 
     def sim(side: int, size: int, seed: int) -> PairedPaths:
         t_order = start_ts + delay_ns
@@ -209,7 +211,8 @@ def model_simulator(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: B
             price = opp + limit_ticks * tok.tick * (1 if side == BID else -1)
         o = Order(side, size, t_order, price)
         r = rollout(model, tok, prompt, book, start_ts, delay_ns + after_ns, pairs, seed,
-                    temperature=temperature, mask=mask, order=o, max_tokens=max_tokens)
+                    temperature=temperature, mask=mask, order=o, max_tokens=max_tokens,
+                    prompt_spread=prompt_spread, history_ts=history_ts)
         g = grid(t_order, t_order + after_ns, step_ns)
         both = [(b, f) for b, f in zip(r.base, r.order, strict=True) if f is not None]
         bp = [book_path(b.sim.events(), g) for b, _ in both]

@@ -10,7 +10,7 @@ from opentelemetry import trace
 
 from counterflow.book import ASK, BID, Book, replay
 from counterflow.paths import BookPath, book_path, grid, mean_se, paired_impact
-from counterflow.rollout import Order, RolloutResult, Stream, rollout, snapshot_prompt
+from counterflow.rollout import Order, RolloutResult, Stream, rollout, snapshot_frame
 from counterflow.serve.config import Settings
 from counterflow.serve.schemas import (
     ArmOut,
@@ -124,10 +124,12 @@ def simulate(req: SimulateRequest, lm: LoadedModel, settings: Settings,
             raise RequestError("the book after the updates must be two-sided and uncrossed")
         start_ts = req.updates[-1].ts_ns if req.updates else req.book.ts_ns
         cold = r.frame.height == 0
-        if cold:
-            prompt = snapshot_prompt(tok, book, start_ts, model.c.ctx // tok.tokens_per_event)
-        else:
-            prompt = tok.encode(r.frame)[-model.c.ctx :]
+        # the prompt, and the spread and activity inputs for a model that has them
+        frame = (snapshot_frame(book, start_ts, model.c.ctx // tok.tokens_per_event) if cold
+                 else r.frame)
+        prompt = tok.encode(frame)[-model.c.ctx :]
+        prompt_spread = tok.encode_spread(frame)[-model.c.ctx :]
+        history_ts = frame["ts_ns"].to_numpy()
         span.set_attribute("cold_start", cold)
         span.set_attribute("prompt_tokens", len(prompt))
     horizon_ns = round(req.horizon_s * 1e9)
@@ -143,7 +145,8 @@ def simulate(req: SimulateRequest, lm: LoadedModel, settings: Settings,
             res: RolloutResult = rollout(
                 model, tok, prompt, book, start_ts, horizon_ns, req.n_streams, req.seed,
                 temperature=req.temperature, mask=req.mask, order=order,
-                max_tokens=settings.max_tokens, tracer=tr)
+                max_tokens=settings.max_tokens, prompt_spread=prompt_spread,
+                history_ts=history_ts, tracer=tr)
         except ValueError as e:
             raise RequestError(str(e)) from e
         span.set_attribute("steps", res.steps)

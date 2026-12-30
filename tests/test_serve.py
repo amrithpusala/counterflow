@@ -163,3 +163,29 @@ def test_store_refuses_mps_and_mismatched_runs(run_dir: Path, tmp_path: Path) ->
 def test_app_without_run_dir_fails_at_startup() -> None:
     with pytest.raises(RuntimeError), TestClient(create_app(Settings(run_dir=None))):
         pass
+
+
+def test_serves_a_model_with_spread_and_activity_inputs(tmp_path: Path) -> None:
+    """A run trained with --spread-feature --activity-feature, warm and cold start."""
+    import torch
+
+    from counterflow.model import EventGPT, config_for
+    from counterflow.tokenizer import N_ACTIVITY, N_SPREAD
+
+    t = tiny()
+    torch.manual_seed(1)
+    t.model = EventGPT(config_for(t.tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2,
+                                  d_ff=64, n_spread=N_SPREAD, n_activity=N_ACTIVITY)).eval()
+    run = save_run(t, tmp_path / "featured")
+    app = create_app(Settings(run_dir=run, max_streams=8, max_horizon_s=5))
+    order = {"side": "buy", "size": 2 * 10**6, "delay_ms": 300}
+    with TestClient(app) as c:
+        info = c.get("/model").json()["config"]
+        assert (info["n_spread"], info["n_activity"]) == (N_SPREAD, N_ACTIVITY)
+        for kw in ({}, {"updates": []}):
+            r = c.post("/simulate", json=body(t, order=order, **kw))
+            assert r.status_code == 200, r.text
+            d = r.json()
+            assert d["meta"]["cold_start"] == ("updates" in kw)
+            for arm in (d["without_order"], d["with_order"]):
+                assert all(s["invalid"] == 0 for s in arm["stats"])

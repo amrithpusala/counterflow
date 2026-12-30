@@ -71,7 +71,9 @@ def main() -> None:
     sim = model_simulator(model, tok, prompt, book, start_ts,
                           delay_ns=int(args.delay * 1e9),
                           after_ns=int(max(args.horizons) * 1e9), pairs=args.pairs,
-                          mask=args.mask, temperature=args.temperature)
+                          mask=args.mask, temperature=args.temperature,
+                          prompt_spread=tok.encode_spread(train)[-model.c.ctx :],
+                          history_ts=train["ts_ns"].to_numpy())
     t = time.time()
     s = sweep(sim, sizes, volume, args.horizons, seed=args.seed, n_boot=args.boot)
     secs = time.time() - t
