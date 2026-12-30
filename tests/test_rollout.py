@@ -1,11 +1,15 @@
 import numpy as np
+import polars as pl
 import pytest
+import torch
 from synth import TICK
-from tiny import tiny
+from tiny import Tiny, tiny
 
 from counterflow.book import ASK, BID, Book, replay
+from counterflow.model import EventGPT, config_for
 from counterflow.paths import book_path, grid, paired_impact
 from counterflow.rollout import Order, order_events, rollout, snapshot_prompt
+from counterflow.tokenizer import N_ACTIVITY, N_SPREAD, Simulator, activity_per_event
 
 SEC = 10**9
 
@@ -123,3 +127,96 @@ def test_snapshot_prompt_is_event_aligned_and_usable() -> None:
     assert len(p) == t.model.c.ctx and len(p) % t.tok.tokens_per_event == 0
     r = rollout(t.model, t.tok, p, t.book, t.start_ts, SEC // 2, 1, seed=0)
     assert r.base[0].stats.invalid() == 0
+
+
+def _featured(seed: int = 9) -> tuple[Tiny, np.ndarray]:
+    """A tiny model with the spread and activity inputs (random embeddings, so they matter)."""
+    t = tiny(seed=seed)
+    torch.manual_seed(1)
+    m = EventGPT(config_for(t.tok.layout, ctx=60, d_model=32, n_layers=1, n_heads=2, d_ff=64,
+                            n_spread=N_SPREAD, n_activity=N_ACTIVITY)).eval()
+    torch.nn.init.normal_(m.spread.weight)  # type: ignore[union-attr]
+    torch.nn.init.normal_(m.activity.weight)  # type: ignore[union-attr]
+    t.model = m
+    return t, replay(t.events).frame["ts_ns"].to_numpy()
+
+
+def test_featured_model_needs_its_inputs() -> None:
+    t, hist = _featured()
+    f = replay(t.events).frame
+    sp = t.tok.encode_spread(f)
+    with pytest.raises(ValueError, match="prompt_spread"):
+        rollout(t.model, t.tok, t.prompt, t.book, t.start_ts, SEC, 1, 0, history_ts=hist)
+    with pytest.raises(ValueError, match="history_ts"):
+        rollout(t.model, t.tok, t.prompt, t.book, t.start_ts, SEC, 1, 0, prompt_spread=sp)
+    with pytest.raises(ValueError, match="book mask"):
+        rollout(t.model, t.tok, t.prompt, t.book, t.start_ts, SEC, 1, 0, mask="none",
+                prompt_spread=sp, history_ts=hist)
+
+
+def test_fork_feeds_spread_and_activity_like_training(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For both arms of every pair, the spread and activity inputs fed for each generated
+    event equal what training computes from the real history followed by the replayed
+    stream (Tokenizer.encode_spread, activity_per_event), including the order's own events.
+    The base arm is the same with and without the order."""
+    import counterflow.rollout as R
+    import counterflow.tokenizer as T
+
+    monkeypatch.setattr(T, "ACTIVITY_MSGS", 20)  # short window, so it slides in the test
+    t, hist = _featured()
+    sp_fed: dict[int, list[int]] = {}
+    orig = R._ref_spread_bucket
+
+    def record(sim: Simulator, new_group: bool) -> int:
+        v = orig(sim, new_group)
+        sp_fed.setdefault(id(sim), []).append(v)
+        return v
+
+    class Recording(T.Activity):
+        def __init__(self, ts: np.ndarray) -> None:
+            super().__init__(ts)
+            self.log: list[int] = []  # deep-copied with the stream at a fork
+
+        def push(self, new_message: bool) -> int:
+            v = super().push(new_message)
+            self.log.append(v)
+            return v
+
+    forced_sp: list[tuple[int, np.ndarray]] = []  # (order time, per-event buckets), per fork
+    enc = t.tok.encode_spread
+
+    def record_forced(frame: pl.DataFrame) -> np.ndarray:
+        out = enc(frame)
+        forced_sp.append((int(frame["ts_ns"][0]), out[:: t.tok.tokens_per_event]))
+        return out
+
+    monkeypatch.setattr(R, "_ref_spread_bucket", record)
+    monkeypatch.setattr(R, "Activity", Recording)
+    f = replay(t.events).frame
+    kw = {"prompt_spread": t.tok.encode_spread(f), "history_ts": hist}
+    plain = rollout(t.model, t.tok, t.prompt, t.book, t.start_ts, 20 * SEC, 2, seed=4, **kw)
+    monkeypatch.setattr(t.tok, "encode_spread", record_forced)
+    o = Order(BID, 2 * 10**6, t.start_ts + 5 * SEC)
+    r = rollout(t.model, t.tok, t.prompt, t.book, t.start_ts, 20 * SEC, 2, seed=4, order=o,
+                **kw)
+    assert [s.tokens for s in r.base] == [s.tokens for s in plain.base]
+    tpe = t.tok.tokens_per_event
+    for b, fk in zip(r.base, r.order, strict=True):
+        assert fk is not None and fk.fill is not None and fk.fork_at is not None
+        n_shared = fk.fork_at // tpe
+        mine = [a for ts, a in forced_sp if ts == fk.fill.ts_ns]
+        assert len(mine) == 1 and len(mine[0]) == fk.fill.tokens // tpe > 0
+        for s, fed in [(b, sp_fed[id(b.sim)]),
+                       (fk, sp_fed[id(b.sim)][:n_shared] + mine[0].tolist()
+                        + sp_fed.get(id(fk.sim), []))]:
+            assert s.stats.invalid() == 0
+            frame = replay(s.sim.events()).frame
+            want_sp = enc(frame)[::tpe]
+            want_ac = activity_per_event(np.concatenate([hist, frame["ts_ns"].to_numpy()])
+                                         )[len(hist):]
+            assert s.act is not None
+            got_ac = np.asarray(s.act.log)  # type: ignore[attr-defined]
+            assert len(want_sp) > 100 and len(fed) >= len(want_sp)
+            assert (np.asarray(fed[: len(want_sp)]) == want_sp).all()
+            assert len(got_ac) >= len(want_ac) and (got_ac[: len(want_ac)] == want_ac).all()
+        assert len(set(want_ac.tolist())) > 1  # the window slides
