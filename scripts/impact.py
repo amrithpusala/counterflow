@@ -3,6 +3,9 @@
 uv run python scripts/impact.py --data ~/counterflow-data/run-2026-12-21 --run runs/phase2 \
     --report reports/impact-phase2
 
+A model trained on other minutes needs --parts, e.g. model F (trained on minutes 0-360 of the
+live recording): --parts '{"train":[0,360]}'.
+
 The start book and prompt come from the end of the train window (the held-out window makes no
 choice here either). From that book, market orders of log-spaced sizes (multiples of the
 median best-level size of the train window, the volume scale V) are injected after
@@ -54,12 +57,15 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--boot", type=int, default=500)
+    ap.add_argument("--parts", type=json.loads, default=PARTS,
+                    help='JSON minutes; only "train" is used: the start book and prompt come '
+                         'from its end')
     args = ap.parse_args()
     args.report.mkdir(parents=True, exist_ok=True)
 
     lm = load_run(args.run, args.device)
     tok, model = lm.tok, lm.model
-    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), PARTS)
+    split = split_by_minutes(load_events(args.data, args.exchange, args.symbol), args.parts)
     train = split.frame("train")
     start_ts = int(train["ts_ns"][-1])
     book = split.book_at(start_ts + 1)
@@ -79,7 +85,7 @@ def main() -> None:
     secs = time.time() - t
     out = s.to_dict() | {"run": str(args.run), "model": lm.info(), "mask": args.mask,
                          "pairs": args.pairs, "delay_s": args.delay, "seconds": secs,
-                         "start_ts_ns": start_ts, "device": args.device,
+                         "start_ts_ns": start_ts, "parts": args.parts, "device": args.device,
                          "torch": torch.__version__}
     (args.report / "results.json").write_text(json.dumps(out, indent=2))
     (args.report / "README.md").write_text(report_md(s, out))
