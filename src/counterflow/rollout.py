@@ -181,7 +181,13 @@ def snapshot_prompt(tok: Tokenizer, book: Book, ts: int, max_events: int) -> np.
     """A prompt for a cold start (no recent events): the snapshot's levels as one message of
     ADDs measured against the snapshot itself, deepest first so the touch comes last. The
     model never saw such a message in training; it only seeds the cache. A real prompt
-    (`history_prompt`) is better whenever recent events are available."""
+    (recent events) is better whenever one is available."""
+    return tok.encode(snapshot_frame(book, ts, max_events))
+
+
+def snapshot_frame(book: Book, ts: int, max_events: int) -> pl.DataFrame:
+    """The replay frame `snapshot_prompt` encodes (for its spread and activity inputs:
+    `Tokenizer.encode_spread` and its ts_ns)."""
     bb, ba = book.best_bid(), book.best_ask()
     if bb is None or ba is None:
         raise ValueError("book must have both sides")
@@ -195,8 +201,7 @@ def snapshot_prompt(tok: Tokenizer, book: Book, ts: int, max_events: int) -> np.
         "size": [r[3] for r in rows], "type": [0] * n, "delta": [r[3] for r in rows],
         "mid2": [bb + ba] * n, "spread": [ba - bb] * n}, schema={k: pl.Int64 for k in (
             "ts_ns", "side", "price", "size", "type", "delta", "mid2", "spread")})
-    toks = tok.encode(frame)
-    return toks
+    return frame
 
 
 def _gumbel(n: int, gen: torch.Generator, device: torch.device) -> torch.Tensor:

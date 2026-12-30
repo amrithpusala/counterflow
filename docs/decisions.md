@@ -56,7 +56,10 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
    (item 4).
 4. Run `scripts/impact.py` on the real Phase 2 checkpoint (CPU), commit
    `reports/impact-phase2/`, and add it to the fidelity baseline if it carries metrics.
-   `rollout.py` must feed the spread feature before it can serve a model that has one.
+   `rollout.py` now feeds the spread and activity inputs (2026-12-30), and the API serves model F:
+   on CPU, a 2 s, 2-pair request with a 0.01 BTC buy from the live book at minute 390 answered
+   200 in 18.5 s with 0 invalid states. That request carried 38,017 book levels, a size to plan
+   the request limits (item 6) around.
 5. Hawkes baseline through the same impact harness (a `PairedSimulator` for it), for the
    model-vs-baseline comparison.
 6. API hardening before any public URL: auth, request-size limits, rate limiting.
