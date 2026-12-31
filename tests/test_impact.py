@@ -53,3 +53,37 @@ def test_model_simulator_wires_through_rollout() -> None:
     assert np.all(p.filled > 0)
     s = sweep(sim, [10**6, 10**7, 3 * 10**7], 10**7, [0.5], n_boot=5)
     assert len(s.points) == 3
+
+
+def test_model_simulator_reports_ticks_jump_and_levels() -> None:
+    """A market order never moves its own mid against itself, and one that clears the best
+    opposite level moves it in its direction before the model reacts. One that empties the
+    opposite side has no mid after it: the jump is NaN, not a number."""
+    t = tiny()
+    sim = model_simulator(t.model, t.tok, t.prompt, t.book, t.start_ts, delay_ns=2 * 10**8,
+                          after_ns=5 * 10**8, pairs=3)
+    for side in (0, 1):
+        p = sim(side, 3 * 10**6, 1)
+        assert p.impact_ticks is not None and p.jump_ticks is not None
+        assert p.levels_hit is not None
+        assert p.impact_ticks.shape == p.impact_bp.shape
+        same = ~np.isnan(p.impact_bp)
+        assert np.all(np.sign(p.impact_ticks[same]) == np.sign(p.impact_bp[same]))
+        assert np.all(p.jump_ticks >= 0)
+        assert np.all(p.levels_hit > 1) and np.all(p.jump_ticks > 0)
+    empty = sim(0, 3 * 10**7, 1)
+    assert empty.jump_ticks is not None and np.all(np.isnan(empty.jump_ticks))
+    s = sweep(sim, [10**6, 10**7], 10**7, [0.5], n_boot=5)
+    big = s.points[-1]
+    assert big.mean_ticks is not None and big.se_ticks is not None
+    small = s.points[0]
+    assert big.levels_hit is not None and small.levels_hit is not None
+    assert big.levels_hit > small.levels_hit
+    assert big.jump_ticks is not None and small.jump_ticks is not None
+    assert big.jump_ticks > small.jump_ticks > 0
+
+
+def test_synthetic_sweep_has_no_tick_columns() -> None:
+    sim = synthetic_simulator(1.0, 0.5, sigma_bp=4.0, volume=V, pairs=8)
+    p = sweep(sim, SIZES[:3], V, [10.0], n_boot=5).points[0]
+    assert p.mean_ticks is None and p.jump_ticks is None and p.levels_hit is None

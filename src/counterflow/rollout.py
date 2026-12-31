@@ -75,6 +75,8 @@ class Fill:
     levels_hit: int = 0  # opposite levels the order touched
     rested: int = 0  # size left resting at the limit price
     tokens: int = 0  # event tokens fed to the model for the order (0 if the book was one-sided)
+    mid2_before: int | None = None  # 2 * mid of the book the order met (None if one-sided)
+    mid2_after: int | None = None  # 2 * mid right after the order's own updates
 
     def avg_price(self) -> int | None:
         """Average fill price, fixed-point (rounded down)."""
@@ -122,6 +124,7 @@ class _Sim(Simulator):
         bb, ba = self.ref
         evs, fill = order_events(self.book, order)
         fill.ts_ns = ts
+        fill.mid2_before = self.book.mid2()
         cols: dict[str, list[int]] = {k: [] for k in ("ts_ns", "side", "price", "size", "type",
                                                        "delta", "mid2", "spread")}
         for side, price, size in evs:
@@ -131,6 +134,7 @@ class _Sim(Simulator):
                 for k, v in zip(cols, (ts, side, price, size, int(etype), delta, bb + ba,
                                        ba - bb), strict=True):
                     cols[k].append(v)
+        fill.mid2_after = self.book.mid2()
         frame = (pl.DataFrame(cols, schema={k: pl.Int64 for k in cols})
                  if cols["ts_ns"] else None)
         return frame, prev_ts, fill

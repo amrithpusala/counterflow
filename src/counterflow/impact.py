@@ -16,6 +16,7 @@ way, so the measurement code is the same for every source.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 
@@ -35,6 +36,9 @@ class PairedPaths:
     impact_bp: np.ndarray  # (pairs, T): sign * (mid_with - mid_without), bp; NaN if unknown
     base_move_bp: np.ndarray  # (pairs, T): no-order mid change since the order's time, bp
     filled: np.ndarray  # (pairs,) size actually filled (fixed-point)
+    impact_ticks: np.ndarray | None = None  # (pairs, T): impact_bp in ticks
+    jump_ticks: np.ndarray | None = None  # (pairs,): sign * mid change by the order's own updates
+    levels_hit: np.ndarray | None = None  # (pairs,): opposite levels the order touched
 
 
 PairedSimulator = Callable[[int, int, int], PairedPaths]  # (side, size, seed) -> paths
@@ -48,6 +52,10 @@ class SizePoint:
     se_bp: list[float]
     n: list[int]
     fill_ratio: float  # mean filled / size (an order can exhaust the opposite side)
+    mean_ticks: list[float] | None = None  # per horizon, if the simulator measures ticks
+    se_ticks: list[float] | None = None
+    jump_ticks: float | None = None  # mean mid jump from the order's own updates, ticks
+    levels_hit: float | None = None  # mean opposite levels touched
 
 
 @dataclass
@@ -93,26 +101,52 @@ def sweep(sim: PairedSimulator, sizes: Sequence[int], volume: int, horizons_s: S
     samples: dict[int, np.ndarray] = {}
     base_moves: list[np.ndarray] = []
     for k, q in enumerate(sizes):
-        imp, fills = [], []
+        imp, imp_t, jumps, levels, fills = [], [], [], [], []
         for j, side in enumerate(sides):
             p = sim(side, int(q), seed + 1000 * k + j)
             imp.append(np.stack([_at(p.t_s, p.impact_bp, h) for h in hs], axis=1))
             base_moves.append(np.stack([_at(p.t_s, p.base_move_bp, h) for h in hs], axis=1))
             fills.append(p.filled / q)
+            if p.impact_ticks is not None:
+                imp_t.append(np.stack([_at(p.t_s, p.impact_ticks, h) for h in hs], axis=1))
+            if p.jump_ticks is not None:
+                jumps.append(p.jump_ticks)
+            if p.levels_hit is not None:
+                levels.append(p.levels_hit)
         x = np.concatenate(imp)
         samples[int(q)] = x
-        n = np.sum(~np.isnan(x), axis=0)
-        mean = np.nanmean(x, axis=0) if x.size else np.full(len(hs), np.nan)
-        sd = np.nanstd(x, axis=0, ddof=1) if len(x) > 1 else np.full(len(hs), np.nan)
-        se = sd / np.sqrt(np.maximum(n, 1))
-        points.append(SizePoint(int(q), q / volume, mean.tolist(), se.tolist(), n.tolist(),
-                                float(np.mean(np.concatenate(fills)))))
+        mean, se, n = _mean_se(x, len(hs))
+        pt = SizePoint(int(q), q / volume, mean.tolist(), se.tolist(), n.tolist(),
+                       float(np.mean(np.concatenate(fills))))
+        if imp_t:
+            mt, st, _ = _mean_se(np.concatenate(imp_t), len(hs))
+            pt.mean_ticks, pt.se_ticks = mt.tolist(), st.tolist()
+        if jumps:
+            pt.jump_ticks = _nanmean(np.concatenate(jumps))
+        if levels:
+            pt.levels_hit = _nanmean(np.concatenate(levels))
+        points.append(pt)
     bm = np.concatenate(base_moves)
     sigmas = np.nanstd(bm, axis=0, ddof=1)
     fits = [fit_law([p.q_over_v for p in points], [samples[p.size][:, i] for p in points],
                     float(sigmas[i]), h, n_boot=n_boot, seed=seed)
             for i, h in enumerate(hs)]
     return Sweep(hs, int(volume), points, fits, samples)
+
+
+def _mean_se(x: np.ndarray, h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mean, standard error and count per column, ignoring NaN."""
+    n = np.sum(~np.isnan(x), axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean = np.nanmean(x, axis=0) if x.size else np.full(h, np.nan)
+        sd = np.nanstd(x, axis=0, ddof=1) if len(x) > 1 else np.full(h, np.nan)
+    return mean, sd / np.sqrt(np.maximum(n, 1)), n
+
+
+def _nanmean(x: np.ndarray) -> float | None:
+    x = x[~np.isnan(x)]
+    return float(x.mean()) if len(x) else None
 
 
 def _fit_once(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[float, float, float]:
@@ -225,6 +259,12 @@ def model_simulator(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: B
         b[b < 0] = np.nan
         move = (b - b[:, :1]) / b[:, :1] * 1e4
         filled = np.array([f.fill.filled if f.fill else 0 for _, f in both], dtype=np.float64)
-        return PairedPaths((g - t_order) / 1e9, imp.bp, move, filled)
+        jump = np.array([o.sign * (f.fill.mid2_after - f.fill.mid2_before) / 2 / tok.tick
+                         if f.fill and f.fill.mid2_before is not None
+                         and f.fill.mid2_after is not None else np.nan
+                         for _, f in both])
+        levels = np.array([f.fill.levels_hit if f.fill else np.nan for _, f in both],
+                          dtype=np.float64)
+        return PairedPaths((g - t_order) / 1e9, imp.bp, move, filled, imp.ticks, jump, levels)
 
     return sim
