@@ -113,11 +113,24 @@ def report_md(s: Sweep, out: dict) -> str:
              f"{out['pairs']} pairs per size and side, order {out['delay_s']} s after the "
              f"start, V = {s.volume / 1e8:.6f} (median best-level size). "
              f"{out['seconds']:.0f} s on {out['device']}.", "",
-             "| Q/V | fill ratio | " + " | ".join(f"I @ {h:g} s (bp)" for h in s.horizons_s)
-             + " |", "|---|---|" + "---|" * len(s.horizons_s)]
+             "Impact is the signed mid difference between the paired streams with and without "
+             "the order (positive = in the order's direction), mean ± standard error. The jump is "
+             "the mid change made by the order's own updates, before the model reacts.", "",
+             "| Q/V | fill ratio | levels touched | jump (ticks) | "
+             + " | ".join(f"I @ {h:g} s (bp)" for h in s.horizons_s) + " |",
+             "|---|---|---|---|" + "---|" * len(s.horizons_s)]
     for p in s.points:
         cells = [f"{m:.3f} ± {e:.3f}" for m, e in zip(p.mean_bp, p.se_bp, strict=True)]
-        lines.append(f"| {p.q_over_v:.3g} | {p.fill_ratio:.2f} | " + " | ".join(cells) + " |")
+        lines.append(f"| {p.q_over_v:.3g} | {p.fill_ratio:.2f} | {_num(p.levels_hit, 1)} | "
+                     f"{_num(p.jump_ticks, 1)} | " + " | ".join(cells) + " |")
+    if all(p.mean_ticks is not None for p in s.points):
+        lines += ["", "| Q/V | " + " | ".join(f"I @ {h:g} s (ticks)" for h in s.horizons_s)
+                  + " |", "|---|" + "---|" * len(s.horizons_s)]
+        for p in s.points:
+            assert p.mean_ticks is not None and p.se_ticks is not None
+            cells = [f"{m:.1f} ± {e:.1f}" for m, e in zip(p.mean_ticks, p.se_ticks,
+                                                         strict=True)]
+            lines.append(f"| {p.q_over_v:.3g} | " + " | ".join(cells) + " |")
     lines += ["", "| horizon | sigma (bp) | delta [95% CI] | Y [95% CI] | Y at delta = 0.5 |",
               "|---|---|---|---|---|"]
     for f in s.fits:
@@ -130,6 +143,10 @@ def report_md(s: Sweep, out: dict) -> str:
                      f"[{f.y_ci[0]:.2f}, {f.y_ci[1]:.2f}] | {f.y_sqrt:.2f} "
                      f"[{f.y_sqrt_ci[0]:.2f}, {f.y_sqrt_ci[1]:.2f}] |")
     return "\n".join(lines) + "\n"
+
+
+def _num(x: float | None, digits: int) -> str:
+    return "—" if x is None else f"{x:.{digits}f}"
 
 
 def plot(s: Sweep, path: Path) -> None:
