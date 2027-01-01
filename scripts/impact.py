@@ -14,6 +14,11 @@ order (counterflow.rollout), and the signed mid difference is measured at each h
 counterflow.impact fits I = Y sigma (Q/V)^delta, where sigma is the no-order mid's volatility
 over the same horizon.
 
+--simulator hawkes runs the run's Hawkes baseline (hawkes.pkl) through the same sweep: its
+message arrivals and marks don't depend on the book, so its impact is the order's own updates
+plus marks placed relative to the moved best prices, with no reaction. It is decoded with
+mask "none", as in evaluate.py, so both arms of a pair keep the same message times.
+
 Runs on CPU by default (--device). Writes results.json, README.md and impact.png.
 """
 
@@ -21,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
 import time
 from pathlib import Path
 
@@ -33,7 +39,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from counterflow.data import load_events, split_by_minutes
-from counterflow.impact import Sweep, model_simulator, sweep
+from counterflow.hawkes import HawkesBaseline
+from counterflow.impact import Sweep, hawkes_simulator, model_simulator, sweep
 from counterflow.serve.store import load_run
 
 PARTS = {"train": (0, 24), "test": (24, 30)}
@@ -57,6 +64,7 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--boot", type=int, default=500)
+    ap.add_argument("--simulator", default="model", choices=["model", "hawkes"])
     ap.add_argument("--parts", type=json.loads, default=PARTS,
                     help='JSON minutes; only "train" is used: the start book and prompt come '
                          'from its end')
@@ -69,21 +77,31 @@ def main() -> None:
     train = split.frame("train")
     start_ts = int(train["ts_ns"][-1])
     book = split.book_at(start_ts + 1)
-    prompt = tok.encode(train)[-model.c.ctx :]
     volume = median_best_size(split.replay.frame, *split.boundaries["train"])
     sizes = sorted({max(int(volume * m), 1) for m in args.multiples})
     print(f"V = median best-level size = {volume / 1e8:.6f}, sizes {[s / 1e8 for s in sizes]}",
           flush=True)
-    sim = model_simulator(model, tok, prompt, book, start_ts,
-                          delay_ns=int(args.delay * 1e9),
-                          after_ns=int(max(args.horizons) * 1e9), pairs=args.pairs,
-                          mask=args.mask, temperature=args.temperature,
-                          prompt_spread=tok.encode_spread(train)[-model.c.ctx :],
-                          history_ts=train["ts_ns"].to_numpy())
+    if args.simulator == "hawkes":
+        with open(args.run / "hawkes.pkl", "rb") as fh:
+            hk_d = pickle.load(fh)
+        hk = HawkesBaseline(hk_d["params"], hk_d["group_sizes"], hk_d["marks"], tok.dt_bin,
+                            tok.layout)
+        args.mask = "none"
+        sim = hawkes_simulator(hk, tok, book, start_ts, delay_ns=int(args.delay * 1e9),
+                               after_ns=int(max(args.horizons) * 1e9), pairs=args.pairs)
+    else:
+        prompt = tok.encode(train)[-model.c.ctx :]
+        sim = model_simulator(model, tok, prompt, book, start_ts,
+                              delay_ns=int(args.delay * 1e9),
+                              after_ns=int(max(args.horizons) * 1e9), pairs=args.pairs,
+                              mask=args.mask, temperature=args.temperature,
+                              prompt_spread=tok.encode_spread(train)[-model.c.ctx :],
+                              history_ts=train["ts_ns"].to_numpy())
     t = time.time()
     s = sweep(sim, sizes, volume, args.horizons, seed=args.seed, n_boot=args.boot)
     secs = time.time() - t
-    out = s.to_dict() | {"run": str(args.run), "model": lm.info(), "mask": args.mask,
+    out = s.to_dict() | {"run": str(args.run), "model": lm.info(),
+                         "simulator": args.simulator, "mask": args.mask,
                          "pairs": args.pairs, "delay_s": args.delay, "seconds": secs,
                          "start_ts_ns": start_ts, "parts": args.parts, "device": args.device,
                          "torch": torch.__version__}
@@ -109,7 +127,8 @@ def median_best_size(frame: pl.DataFrame, lo: int, hi: int) -> int:
 
 
 def report_md(s: Sweep, out: dict) -> str:
-    lines = [f"# Market impact ({out['run']}, mask {out['mask']})", "",
+    lines = [f"# Market impact ({out['run']}, {out.get('simulator', 'model')}, mask "
+             f"{out['mask']})", "",
              f"{out['pairs']} pairs per size and side, order {out['delay_s']} s after the "
              f"start, V = {s.volume / 1e8:.6f} (median best-level size). "
              f"{out['seconds']:.0f} s on {out['device']}.", "",
