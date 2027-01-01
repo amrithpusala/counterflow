@@ -57,13 +57,17 @@ ROADMAP. The serve-api handoff is done: PR #2 was retargeted, rebased and merged
 4. Impact eval of the real model. Done (2026-12-31): `reports/impact-f/`, model F from minute
    360 of the live recording, two sweeps (0.1-16 V and 1-100 V, 16 pairs per size and side).
    The order's own updates move the mid 55 ticks at 1 V to 430 ticks at 100 V (27 levels;
-   1 bp = 471 ticks). The model gives back about half of that within 0.5 s, and impact barely
+   1 bp = 471 ticks). About half of that remains at 0.5 s, and impact barely
    grows with size: at 0.5 s delta = 0.26 [0.00, 0.56], and Y at delta = 0.5 is about 0.08.
    Paired differences at 2 and 10 s are noise at 16 pairs. No KS rows, so not in the fidelity
    baseline. `rollout.py` feeds the spread and activity inputs, and the API serves model F
    (a 2 s, 2-pair request answered in 18.5 s on CPU; its 38,017 book levels are a size to plan
    the request limits of item 6 around).
-5. Hawkes baseline through the same impact harness (a `PairedSimulator` for it), for the
-   model-vs-baseline comparison.
+5. Hawkes baseline through the same impact harness. Done (2027-01-01): `impact.hawkes_simulator`
+   and `scripts/impact.py --simulator hawkes`, results in `reports/impact-f/hawkes/`. Hawkes
+   never reacts to the book, yet keeps a similar share of the jump at 0.5 s (62% summed over
+   sizes, model 53%): most of the give-back is mechanical (marks placed relative to the moved
+   best prices). The two agree within noise at every size but 100 V, where the model keeps
+   108 ticks and Hawkes 321 (difference -212 +/- 86).
 6. API hardening before any public URL: auth, request-size limits, rate limiting.
 7. Deploy on Modal (`docs/deploy-modal.md`). Creates a cloud resource: needs the owner.
