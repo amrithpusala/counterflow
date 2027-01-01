@@ -16,6 +16,7 @@ way, so the measurement code is the same for every source.
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
@@ -24,10 +25,11 @@ import numpy as np
 from scipy.optimize import curve_fit
 
 from counterflow.book import ASK, BID, Book
+from counterflow.hawkes import HawkesBaseline
 from counterflow.model import EventGPT
 from counterflow.paths import book_path, grid, paired_impact
-from counterflow.rollout import Order, rollout
-from counterflow.tokenizer import Tokenizer
+from counterflow.rollout import Fill, Order, _Sim, rollout
+from counterflow.tokenizer import Simulator, Tokenizer
 
 
 @dataclass
@@ -247,24 +249,79 @@ def model_simulator(model: EventGPT, tok: Tokenizer, prompt: np.ndarray, book: B
         r = rollout(model, tok, prompt, book, start_ts, delay_ns + after_ns, pairs, seed,
                     temperature=temperature, mask=mask, order=o, max_tokens=max_tokens,
                     prompt_spread=prompt_spread, history_ts=history_ts)
-        g = grid(t_order, t_order + after_ns, step_ns)
-        both = [(b, f) for b, f in zip(r.base, r.order, strict=True) if f is not None]
-        bp = [book_path(b.sim.events(), g) for b, _ in both]
-        op = [book_path(f.sim.events(), g) for _, f in both]
-        if not both:
-            nan = np.full((0, len(g)), np.nan)
-            return PairedPaths((g - t_order) / 1e9, nan, nan, np.zeros(0))
-        imp = paired_impact(bp, op, o.sign, tok.tick)
-        b = np.stack([p.mid2 for p in bp]).astype(np.float64)
-        b[b < 0] = np.nan
-        move = (b - b[:, :1]) / b[:, :1] * 1e4
-        filled = np.array([f.fill.filled if f.fill else 0 for _, f in both], dtype=np.float64)
-        jump = np.array([o.sign * (f.fill.mid2_after - f.fill.mid2_before) / 2 / tok.tick
-                         if f.fill and f.fill.mid2_before is not None
-                         and f.fill.mid2_after is not None else np.nan
-                         for _, f in both])
-        levels = np.array([f.fill.levels_hit if f.fill else np.nan for _, f in both],
-                          dtype=np.float64)
-        return PairedPaths((g - t_order) / 1e9, imp.bp, move, filled, imp.ticks, jump, levels)
+        both = [(b.sim, f.sim, f.fill) for b, f in zip(r.base, r.order, strict=True)
+                if f is not None]
+        return _paired_paths(both, o.sign, t_order, after_ns, step_ns, tok.tick)
 
     return sim
+
+
+def _paired_paths(both: Sequence[tuple[Simulator, Simulator, Fill | None]], sign: int,
+                  t_order: int, after_ns: int, step_ns: int, tick: int) -> PairedPaths:
+    """PairedPaths from (base, order arm, fill) per pair, on a grid from the order's time."""
+    g = grid(t_order, t_order + after_ns, step_ns)
+    if not both:
+        nan = np.full((0, len(g)), np.nan)
+        return PairedPaths((g - t_order) / 1e9, nan, nan, np.zeros(0))
+    bp = [book_path(b.events(), g) for b, _, _ in both]
+    op = [book_path(o.events(), g) for _, o, _ in both]
+    imp = paired_impact(bp, op, sign, tick)
+    b = np.stack([p.mid2 for p in bp]).astype(np.float64)
+    b[b < 0] = np.nan
+    move = (b - b[:, :1]) / b[:, :1] * 1e4
+    filled = np.array([f.filled if f else 0 for _, _, f in both], dtype=np.float64)
+    jump = np.array([sign * (f.mid2_after - f.mid2_before) / 2 / tick
+                     if f and f.mid2_before is not None and f.mid2_after is not None else np.nan
+                     for _, _, f in both])
+    levels = np.array([f.levels_hit if f else np.nan for _, _, f in both], dtype=np.float64)
+    return PairedPaths((g - t_order) / 1e9, imp.bp, move, filled, imp.ticks, jump, levels)
+
+
+def hawkes_simulator(hk: HawkesBaseline, tok: Tokenizer, book: Book, start_ts: int, *,
+                     delay_ns: int, after_ns: int, pairs: int, mask: str = "none",
+                     step_ns: int = 100_000_000) -> PairedSimulator:
+    """The Hawkes baseline as a PairedSimulator. Each pair decodes one Hawkes token stream
+    from the start book; the order arm forks when simulated time first reaches the order's
+    time (as in `rollout`), takes the order, and then decodes the same remaining tokens.
+    Arrivals and marks don't depend on the book, so any impact comes only from the order's
+    own updates and from marks being placed relative to the moved best prices: the
+    no-reaction reference for the model. mask: how far-bin prices are resolved (Simulator);
+    with "none" both arms draw the same random numbers, so their message times match."""
+
+    def sim(side: int, size: int, seed: int) -> PairedPaths:
+        t_order = start_ts + delay_ns
+        end = t_order + after_ns
+        o = Order(side, size, t_order)
+        rng = np.random.default_rng(seed)
+        both: list[tuple[Simulator, Simulator, Fill | None]] = []
+        for i in range(pairs):
+            toks = hk.generate((end - start_ts) / 1e9 + 5, rng)
+            base, arm, fill = hawkes_pair(toks, tok, book, start_ts, o, end,
+                                          seed=seed * 7919 + i, mask=mask)
+            if arm is not None:
+                both.append((base, arm, fill))
+        return _paired_paths(both, o.sign, t_order, after_ns, step_ns, tok.tick)
+
+    return sim
+
+
+def hawkes_pair(tokens: np.ndarray, tok: Tokenizer, book: Book, start_ts: int, order: Order,
+                end_ns: int, *, seed: int, mask: str = "none"
+                ) -> tuple[Simulator, Simulator | None, Fill | None]:
+    """Decode one token stream twice: the base arm, and the order arm that forks when
+    simulated time first reaches order.ts_ns, takes the order, then decodes the same
+    remaining tokens. Both stop once past end_ns. (None, None) for the arm and fill if the
+    stream never reaches the order's time."""
+    base = _Sim(tok, copy.deepcopy(book), start_ts, seed=seed, mask=mask)
+    arm: _Sim | None = None
+    fill: Fill | None = None
+    for row in tokens.reshape(-1, tok.tokens_per_event):
+        base.step(row)
+        if arm is not None:
+            arm.step(row)
+        elif base.ts >= order.ts_ns:
+            arm = copy.deepcopy(base)
+            _, _, fill = arm.apply_order(order, max(order.ts_ns, base.ts + 1))
+        if base.ts >= end_ns:
+            break
+    return base, arm, fill

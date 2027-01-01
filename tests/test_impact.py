@@ -1,8 +1,19 @@
 import numpy as np
+import polars as pl
 import pytest
 from tiny import tiny
 
-from counterflow.impact import model_simulator, sweep, synthetic_simulator
+from counterflow.book import replay
+from counterflow.generate import decode_tokens
+from counterflow.hawkes import HawkesBaseline
+from counterflow.impact import (
+    hawkes_pair,
+    hawkes_simulator,
+    model_simulator,
+    sweep,
+    synthetic_simulator,
+)
+from counterflow.rollout import Order
 
 V = 10**8
 SIZES = [int(V * f) for f in np.geomspace(0.01, 10, 8)]
@@ -87,3 +98,48 @@ def test_synthetic_sweep_has_no_tick_columns() -> None:
     sim = synthetic_simulator(1.0, 0.5, sigma_bp=4.0, volume=V, pairs=8)
     p = sweep(sim, SIZES[:3], V, [10.0], n_boot=5).points[0]
     assert p.mean_ticks is None and p.jump_ticks is None and p.levels_hit is None
+
+
+def _hawkes(t):  # type: ignore[no-untyped-def]
+    f = replay(t.events).frame
+    return HawkesBaseline.fit_tokens(t.tok.encode(f), f["ts_ns"].to_numpy(), t.tok.dt_bin,
+                                     t.tok.layout)
+
+
+def test_hawkes_pair_shares_the_stream_and_forks_once() -> None:
+    """The base arm is the plain decode of the stream. The order arm has the same events up
+    to the fork, then the order's updates as one message, then the same messages at the same
+    gaps (mask "none": both arms draw the same random numbers)."""
+    t = tiny()
+    toks = _hawkes(t).generate(5.0, np.random.default_rng(4))
+    t_order, end = t.start_ts + 10**9, t.start_ts + 3 * 10**9
+    base, arm, fill = hawkes_pair(toks, t.tok, t.book, t.start_ts, Order(0, 3 * 10**6, t_order),
+                                  end, seed=9)
+    plain = decode_tokens(t.tok, toks, t.book, t.start_ts, end - t.start_ts, seed=9)
+    b = base.events()
+    assert b.equals(plain.events())
+    assert arm is not None and fill is not None and fill.filled == 3 * 10**6
+    a = arm.events()
+    n_before = b.filter(pl.col("exchange_ts_ns") <= fill.ts_ns - 1).height
+    assert a.head(n_before).equals(b.head(n_before))
+    order_rows = a.filter(pl.col("exchange_ts_ns") == fill.ts_ns)
+    assert order_rows.height >= fill.levels_hit
+    after_a = a.filter(pl.col("exchange_ts_ns") > fill.ts_ns)["exchange_ts_ns"].unique()
+    after_b = b.filter(pl.col("exchange_ts_ns") > fill.ts_ns)["exchange_ts_ns"].unique()
+    # Same gaps between messages; the arm runs the 1 ns the order took (at base.ts + 1) behind.
+    shift = after_a.sort() - after_b.sort()
+    assert after_b.len() > 0 and shift.to_list() == [1] * after_b.len()
+
+
+def test_hawkes_simulator_measures_the_mechanical_impact() -> None:
+    t = tiny()
+    sim = hawkes_simulator(_hawkes(t), t.tok, t.book, t.start_ts, delay_ns=5 * 10**8,
+                           after_ns=10**9, pairs=4)
+    p = sim(1, 3 * 10**6, 0)
+    assert p.impact_ticks is not None and p.jump_ticks is not None
+    assert p.levels_hit is not None
+    assert len(p.filled) == 4 and np.all(p.filled == 3 * 10**6)
+    assert np.all(p.levels_hit > 1) and np.all(p.jump_ticks > 0)
+    assert sim(1, 3 * 10**6, 0).impact_bp.tolist() == p.impact_bp.tolist()  # seeded
+    s = sweep(sim, [10**6, 10**7], 10**7, [0.5], n_boot=5)
+    assert s.points[1].jump_ticks > s.points[0].jump_ticks > 0  # type: ignore[operator]
